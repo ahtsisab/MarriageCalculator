@@ -622,7 +622,7 @@ class TestFrontend(unittest.TestCase):
             "showAddHand", "finalizeHand", "setWinner", "setStatus", "setMaal",
             "toggleBetterGame", "editLastHand",
             # Share/join
-            "showShareDialog", "closeShareDialog", "copyJoinCode",
+            "showShareDialog", "closeShareDialog", "shareInvite",
             "showJoinDialog", "closeJoinDialog", "doJoinGame",
             # End/resume game
             "showEndGame", "closeEndGameConfirm", "confirmEndGame",

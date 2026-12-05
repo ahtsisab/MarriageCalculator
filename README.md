@@ -452,6 +452,7 @@ All endpoints are under `/api`, take and return JSON, and (except register/login
 - **API calls** go through `apiFetch(path, opts)`, which adds the token and throws on non-2xx responses.
 - **Permissions UI:** `applyGamePermissions()` is the single place that shows or hides game controls from `is_owner`, `can_edit` and `is_active`.
 - **Optimistic hands:** saving a hand updates the scoreboard immediately using `_computePointsLocally`, then syncs through a sequential queue (`_syncQueue`); on failure the change is rolled back and an error banner is shown.
+- **Invite links:** the Share dialog's button opens the phone's native share menu (`navigator.share`), or copies the invite where that isn't available. The link is the page's own URL plus `?join=CODE`; on load the code is stashed in `sessionStorage` and removed from the address bar, and once the user is signed in (`_consumePendingJoin`) they join and land in the game.
 - **Security rule:** never interpolate user-provided text (game or player names) into inline `onclick="…"` handlers — pass ids and look the name up in JS. `esc()` is for HTML text and attributes only.
 
 ---

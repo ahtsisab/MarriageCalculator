@@ -1057,8 +1057,8 @@ body {
     <div class="join-code-box">
       <div class="join-code-label">Join Code</div>
       <div class="join-code-value" id="share-code-display">—</div>
-      <div class="join-code-desc">Share this code with friends so they can join and add hands to this game.</div>
-      <button class="btn-secondary btn-sm" onclick="copyJoinCode()">Copy Code</button>
+      <div class="join-code-desc">Send friends the invite link — opening it joins them to this game. They can also enter the code under Join.</div>
+      <button class="btn-secondary btn-sm" id="share-invite-btn" onclick="shareInvite()">Share Invite</button>
     </div>
     <div id="share-members-section" style="display:none">
       <div class="join-code-label" style="margin-bottom:6px">Also in this game</div>
@@ -1368,6 +1368,7 @@ function _handleAuthResponse(resp) {
   currentUser = { id: resp.id, name: resp.name, is_admin: !!resp.is_admin };
   renderUserBadge();
   showScreen('screen-home');
+  _consumePendingJoin();
 }
 
 async function doLogin() {
@@ -2481,6 +2482,9 @@ async function showShareDialog() {
     } else {
       membersSection.style.display = 'none';
     }
+    // Phones (and some browsers) have a native share menu; elsewhere we copy instead
+    document.getElementById('share-invite-btn').textContent =
+      navigator.share ? 'Share Invite' : 'Copy Invite Link';
     document.getElementById('share-dialog-overlay').classList.add('visible');
   } catch(e) { alert('Could not get share code: ' + e.message); }
   finally { loading(false); }
@@ -2502,15 +2506,37 @@ function closeShareDialog() {
   document.getElementById('share-dialog-overlay').classList.remove('visible');
 }
 
-async function copyJoinCode() {
+// Link that joins the game when opened: this page's own address + ?join=CODE
+function _inviteUrl(code) {
+  return `${location.origin}${location.pathname}?join=${encodeURIComponent(code)}`;
+}
+
+// Opens the phone's share menu with an invite link; falls back to the clipboard.
+// Must run directly from the button tap (no awaits before navigator.share),
+// otherwise iOS Safari refuses to open the share menu.
+async function shareInvite() {
+  const code = _currentShareCode;
+  if (!code) return;
+  const url  = _inviteUrl(code);
+  const text = `Join "${currentGame?.name ?? 'my game'}" on Marriage Calculator (code ${code})`;
+
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: 'Marriage Calculator', text, url });
+      return;
+    } catch (e) {
+      if (e.name === 'AbortError') return;  // user closed the share menu
+      // anything else (e.g. not allowed): fall through to copying
+    }
+  }
+  const btn = document.getElementById('share-invite-btn');
   try {
-    await navigator.clipboard.writeText(_currentShareCode);
-    const btn = document.querySelector('#share-dialog-overlay .btn-secondary');
+    await navigator.clipboard.writeText(`${text}\n${url}`);
     const orig = btn.textContent;
     btn.textContent = 'Copied!';
     setTimeout(() => { btn.textContent = orig; }, 1800);
-  } catch(_) {
-    prompt('Copy this code:', _currentShareCode);
+  } catch (_) {
+    prompt('Copy this invite link:', url);
   }
 }
 
@@ -2540,6 +2566,37 @@ async function doJoinGame() {
     openGame(game.id);
   } catch(e) { showError('join-error', e.message); }
   finally { loading(false); }
+}
+
+// ── Invite links (?join=CODE) ────────────────────────────────────────────────
+// The code is remembered for this tab and removed from the address bar, so it
+// survives signing in / registering and isn't re-used on refresh.
+const STORAGE_PENDING_JOIN = 'mc-pending-join';
+
+function _captureJoinParam() {
+  const params = new URLSearchParams(location.search);
+  const code = (params.get('join') || '').trim().toUpperCase();
+  if (!params.has('join')) return;
+  if (/^[A-Z0-9]{5}$/.test(code)) sessionStorage.setItem(STORAGE_PENDING_JOIN, code);
+  params.delete('join');
+  const rest = params.toString();
+  history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
+}
+
+// Call once the user is signed in. Joins and opens the invited game; if that
+// fails (e.g. they own it, or the code is wrong), shows the Join dialog prefilled.
+async function _consumePendingJoin() {
+  const code = sessionStorage.getItem(STORAGE_PENDING_JOIN);
+  if (!code) return;
+  sessionStorage.removeItem(STORAGE_PENDING_JOIN);
+  try {
+    const game = await apiFetch('/games/join', { method: 'POST', body: JSON.stringify({ code }) });
+    openGame(game.id);
+  } catch (e) {
+    showJoinDialog();
+    document.getElementById('join-code-input').value = code;
+    showError('join-error', e.message);
+  }
 }
 
 document.getElementById('join-dialog-overlay').addEventListener('click', e => {
@@ -2685,6 +2742,8 @@ async function adminOpenGame(gameId, userId) {
   const cachedPw = sessionStorage.getItem(STORAGE_ADMIN);
   if (cachedPw) _adminPassword = cachedPw;
 
+  _captureJoinParam();  // remember ?join=CODE until the user is signed in
+
   const token = localStorage.getItem(STORAGE_TOKEN);
   if (!token) { showScreen('screen-auth'); return; }
 
@@ -2696,6 +2755,7 @@ async function adminOpenGame(gameId, userId) {
     currentUser = { id: user.id, name: user.name, is_admin: !!user.is_admin };
     renderUserBadge();
     showScreen('screen-home');
+    _consumePendingJoin();
   } catch(_) {
     // Token expired or invalid — stay on auth screen
     localStorage.removeItem(STORAGE_TOKEN);
