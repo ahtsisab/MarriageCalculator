@@ -942,7 +942,13 @@ body {
     <!-- Settlement panel — shown permanently when game is ended -->
     <div id="settlement-panel" style="display:none;margin-top:12px">
         <div class="card" data-suit="♥">
-        <h3 style="margin:0 0 14px">🏆 Final Settlement</h3>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:14px;padding-right:22px">
+          <h3 style="margin:0">🏆 Final Settlement</h3>
+          <button class="btn-secondary btn-sm icon-btn" id="share-result-btn" onclick="shareResult()" title="Share result" aria-label="Share result">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+            <span class="btn-label">Share</span>
+          </button>
+        </div>
         <div id="settlement-winner" style="margin-bottom:12px;font-size:14px;color:var(--text-dim)"></div>
         <div id="settlement-transfers"></div>
       </div>
@@ -2340,22 +2346,63 @@ async function confirmEndGame() {
   finally { loading(false); }
 }
 
-function renderSettlementPanel() {
-  const board = currentGame._lastBoard;
-  if (!board) return;
+// Everything the settlement panel and the shared result text need, computed once
+function _settlementData() {
+  const board = currentGame?._lastBoard;
+  if (!board) return null;
   const { totals } = board;
-  const players  = currentGame.players;
-  const stake    = parseFloat(currentGame.stake_per_point) || 0;
-  const sym      = currencySymbol(currentGame.currency);
-
-  const winner = players.reduce((best, p) =>
+  const players = currentGame.players;
+  const stake   = parseFloat(currentGame.stake_per_point) || 0;
+  const sym     = currencySymbol(currentGame.currency);
+  const winner  = players.reduce((best, p) =>
     (totals[p.id] ?? 0) > (totals[best.id] ?? 0) ? p : best, players[0]);
+  const standings = [...players].sort((a, b) => (totals[b.id] ?? 0) - (totals[a.id] ?? 0));
+  const transfers = stake > 0 ? _computeSettlements(players, totals, stake) : [];
+  return { totals, players, stake, sym, winner, standings, transfers, handCount: board.hands.length };
+}
+
+// Plain-text summary for messaging apps
+function _settlementText() {
+  const d = _settlementData();
+  if (!d) return '';
+  const money = pts => `${pts < 0 ? '-' : ''}${d.sym}${Math.abs(pts * d.stake).toFixed(2)}`;
+  const lines = [
+    `🃏 ${currentGame.name} — final result (${d.handCount} hand${d.handCount !== 1 ? 's' : ''})`,
+    `🏆 ${d.winner.name} wins with ${fmtPts(d.totals[d.winner.id] ?? 0)} pts`,
+    '',
+    'Final scores:',
+    ...d.standings.map((p, i) => {
+      const t = d.totals[p.id] ?? 0;
+      return `${i + 1}. ${p.name}: ${fmtPts(t)}${d.stake > 0 ? ` (${money(t)})` : ''}`;
+    }),
+  ];
+  if (d.stake > 0) {
+    lines.push('', 'Settle up:');
+    if (d.transfers.length) {
+      d.transfers.forEach(t => lines.push(`• ${t.from} pays ${t.to} ${d.sym}${t.amount.toFixed(2)}`));
+    } else {
+      lines.push('Everyone is even — no transfers needed!');
+    }
+  }
+  return lines.join('\n');
+}
+
+function shareResult() {
+  const text = _settlementText();
+  if (text) _shareOrCopy({ title: `${currentGame.name} — final result`, text },
+                         document.getElementById('share-result-btn'), text);
+}
+
+function renderSettlementPanel() {
+  const data = _settlementData();
+  if (!data) return;
+  const { totals, players, stake, sym, winner } = data;
   document.getElementById('settlement-winner').innerHTML =
     `<strong style="color:var(--gold)">${esc(winner.name)}</strong> wins with ${totals[winner.id] > 0 ? '+' : ''}${totals[winner.id] ?? 0} pts`;
 
   const el = document.getElementById('settlement-transfers');
   if (stake > 0) {
-    const transfers = _computeSettlements(players, totals, stake);
+    const { transfers } = data;
     if (!transfers.length) {
       el.innerHTML = `<div class="settlement-zero">Everyone is even — no transfers needed!</div>`;
     } else {
@@ -2371,8 +2418,7 @@ function renderSettlementPanel() {
           </div>`).join('')}`;
     }
   } else {
-    const sorted = [...players].sort((a,b) => (totals[b.id]??0) - (totals[a.id]??0));
-    el.innerHTML = sorted.map((p, i) => {
+    el.innerHTML = data.standings.map((p, i) => {
       const t = totals[p.id] ?? 0;
       return `<div class="settlement-card" style="justify-content:space-between">
         <span style="font-family:'DM Mono',monospace;font-size:11px;color:var(--text-mute);width:20px">${i+1}</span>
@@ -2511,33 +2557,40 @@ function _inviteUrl(code) {
   return `${location.origin}${location.pathname}?join=${encodeURIComponent(code)}`;
 }
 
-// Opens the phone's share menu with an invite link; falls back to the clipboard.
-// Must run directly from the button tap (no awaits before navigator.share),
-// otherwise iOS Safari refuses to open the share menu.
-async function shareInvite() {
-  const code = _currentShareCode;
-  if (!code) return;
-  const url  = _inviteUrl(code);
-  const text = `Join "${currentGame?.name ?? 'my game'}" on Marriage Calculator (code ${code})`;
-
+// Opens the phone's share menu; where there isn't one, copies `copyText` to the
+// clipboard and briefly says "Copied!" on the button. Must be called directly
+// from the button tap (no awaits before navigator.share) or iOS Safari refuses.
+async function _shareOrCopy(shareData, btn, copyText) {
   if (navigator.share) {
     try {
-      await navigator.share({ title: 'Marriage Calculator', text, url });
+      await navigator.share(shareData);
       return;
     } catch (e) {
       if (e.name === 'AbortError') return;  // user closed the share menu
       // anything else (e.g. not allowed): fall through to copying
     }
   }
-  const btn = document.getElementById('share-invite-btn');
   try {
-    await navigator.clipboard.writeText(`${text}\n${url}`);
-    const orig = btn.textContent;
-    btn.textContent = 'Copied!';
-    setTimeout(() => { btn.textContent = orig; }, 1800);
+    await navigator.clipboard.writeText(copyText);
+    const label = btn?.querySelector('.btn-label') || btn;  // icon buttons keep their icon
+    if (label) {
+      const orig = label.textContent;
+      label.textContent = 'Copied!';
+      setTimeout(() => { label.textContent = orig; }, 1800);
+    }
   } catch (_) {
-    prompt('Copy this invite link:', url);
+    prompt('Copy this:', copyText);
   }
+}
+
+// Invite link for the Share dialog's button
+function shareInvite() {
+  const code = _currentShareCode;
+  if (!code) return;
+  const url  = _inviteUrl(code);
+  const text = `Join "${currentGame?.name ?? 'my game'}" on Marriage Calculator (code ${code})`;
+  _shareOrCopy({ title: 'Marriage Calculator', text, url },
+               document.getElementById('share-invite-btn'), `${text}\n${url}`);
 }
 
 document.getElementById('share-dialog-overlay').addEventListener('click', e => {
