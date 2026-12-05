@@ -23,6 +23,7 @@ A points calculator for the Nepali card game **Marriage**. Players record each h
    - [Rate limiting](#rate-limiting)
    - [Scoring](#scoring)
    - [Editing hands](#editing-hands)
+   - [Weak connections and retries](#weak-connections-and-retries)
 5. [API reference](#api-reference)
 6. [Frontend overview](#frontend-overview)
 7. [Tests](#tests)
@@ -186,7 +187,7 @@ All endpoints live on one blueprint under `/api`. Key helpers:
 
 #### `hand_model.py`
 - `compute_points(...)` — the scoring formula. Pure: no database, no side effects on its input. See [Scoring](#scoring).
-- `finalize_hand` — score and insert a new hand (next `hand_number`).
+- `finalize_hand` — score and insert a new hand (next `hand_number`). Accepts an optional `client_id`; saving the same one twice returns the existing hand instead of a duplicate. See [Weak connections and retries](#weak-connections-and-retries).
 - `replace_hand` — score and replace an existing hand's entries in one transaction. See [Editing hands](#editing-hands).
 - `get_hand`, `is_last_hand`, `delete_hand`.
 
@@ -281,6 +282,7 @@ erDiagram
         int hand_number "unique per game"
         bool better_game "all points doubled"
         timestamp played_at
+        text client_id "set by the phone; unique per game"
     }
     hand_entries {
         int id PK
@@ -375,6 +377,26 @@ Only the **last** hand of an **active** game can be edited or deleted.
 - The stored `maal` is what the user entered; the duplee bonus is applied only while scoring. Re-saving a hand unchanged therefore produces identical points.
 - Hands saved before this rule existed may have the bonus included in the stored maal for a Duplee winner; editing such a hand would apply the bonus again.
 
+### Weak connections and retries
+
+Card games often happen where the signal is poor, so saving a hand never depends on the connection being up at that moment.
+
+**On the phone (`index.html`, "Outbox" section):**
+- Finalizing a hand scores it on the phone and adds it to an **outbox** stored in `localStorage` (`mc-outbox`), tagged with the user and game. It survives weak signal, reloads and the phone killing the tab.
+- The scoreboard is always drawn as *server data + this device's pending hands*: `_setBoard()` keeps the server copy in `currentGame._serverBoard` and builds `currentGame._lastBoard` from it plus the outbox. Pending hands show ⏳, and a status line above the scoreboard says how many are waiting.
+- `_flushOutbox()` sends queued hands **one at a time, oldest first**. It runs after each new hand, when a game opens, after signing in, when the phone comes back online, when the app returns to the foreground, and on a timer.
+- **Network failures, 5xx, 408 and 429** keep the hand and retry with backoff (2 s, doubling to a 1-minute cap). **401** keeps it and asks the user to sign in. **Any other 4xx** (e.g. the game was ended, or the hand is invalid) drops it and shows a message — the only way a queued hand is discarded.
+- **Roster changes** — switching a player on/off and renaming — use the same outbox (`player-active`, `player-rename` ops), so they keep their order relative to hands. They're applied on screen immediately and re-applied over freshly loaded players (`_applyPendingPlayerChanges`). A newer change to the same player replaces an older one that hasn't been sent yet. If the server rejects one (e.g. the name is taken), the player is put back as they were. Both requests set an explicit value, so resending is harmless.
+- **Adding and deleting players still need a connection**: a new player has no id until the server creates it, and hands can't reference it before then. Offline, these show "needs a connection" instead of failing obscurely.
+- End Game is blocked while the current game has changes waiting, since the server would refuse hands afterwards.
+- Starting the app with no connection no longer logs you out: the token is only discarded on a 401, and the session check retries when the phone is back online.
+
+**On the server:**
+- New hands carry a `client_id` (a UUID made on the phone). `hands` has a unique index on `(game_id, client_id)`. If a hand with that `client_id` already exists, `POST /games/:id/hands` returns it with **200** instead of creating a duplicate — even if the game has ended since, because the first attempt got in before it did.
+- Two copies racing each other are handled too: the loser of the unique index looks up and returns the winner's hand.
+- The scoreboard includes each hand's `client_id`, so if a save succeeded but the reply was lost, the phone sees its hand on the server and removes it from the outbox without resending.
+- Edits (`PUT /hands/:id`) replace the whole hand, so sending one twice is harmless.
+
 ---
 
 ## API reference
@@ -428,7 +450,7 @@ All endpoints are under `/api`, take and return JSON, and (except register/login
 
 | Method | Path | Who | Description |
 |---|---|---|---|
-| POST | `/games/:id/hands` | editor | `{better_game, entries: [{player_id, status, maal, is_winner, is_punished}]}` |
+| POST | `/games/:id/hands` | editor | `{better_game, client_id?, entries: [{player_id, status, maal, is_winner, is_punished}]}` → 201, or 200 with the existing hand if `client_id` was already saved |
 | GET | `/hands/:id` | member | One hand with entries. |
 | PUT | `/hands/:id` | editor | Replace the last hand atomically (same body as POST). |
 | DELETE | `/hands/:id` | editor | Delete the last hand. |
@@ -451,7 +473,7 @@ All endpoints are under `/api`, take and return JSON, and (except register/login
 - **State** lives in a few globals: `currentUser`, `currentGame` (including `_lastBoard`, the latest scoreboard) and `handEntries` (the hand being entered).
 - **API calls** go through `apiFetch(path, opts)`, which adds the token and throws on non-2xx responses.
 - **Permissions UI:** `applyGamePermissions()` is the single place that shows or hides game controls from `is_owner`, `can_edit` and `is_active`.
-- **Optimistic hands:** saving a hand updates the scoreboard immediately using `_computePointsLocally`, then syncs through a sequential queue (`_syncQueue`); on failure the change is rolled back and an error banner is shown.
+- **Saving hands:** new and edited hands go into an outbox on the device and appear instantly (scored by `_computePointsLocally`), then sync in the background with retries. See [Weak connections and retries](#weak-connections-and-retries).
 - **Invite links:** the Share dialog's button opens the phone's native share menu (`navigator.share`), or copies the invite where that isn't available. The link is the page's own URL plus `?join=CODE`; on load the code is stashed in `sessionStorage` and removed from the address bar, and once the user is signed in (`_consumePendingJoin`) they join and land in the game.
 - **Security rule:** never interpolate user-provided text (game or player names) into inline `onclick="…"` handlers — pass ids and look the name up in JS. `esc()` is for HTML text and attributes only.
 

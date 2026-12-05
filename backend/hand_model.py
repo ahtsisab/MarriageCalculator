@@ -105,9 +105,17 @@ def _insert_entries(cur, hand_id: int, entries: list[dict]) -> None:
         ))
 
 
+def hand_id_by_client_id(game_id: int, client_id: str) -> int | None:
+    with db() as cur:
+        cur.execute("SELECT id FROM hands WHERE game_id = %s AND client_id = %s", (game_id, client_id))
+        row = cur.fetchone()
+    return row["id"] if row else None
+
+
 def finalize_hand(game_id: int, raw_entries: list[dict], better_game: bool = False,
                   penalty_seen: int = 3, penalty_unseen: int = 10,
-                  duplee_bonus: int = 0, penalty_punish: int = 0) -> dict:
+                  duplee_bonus: int = 0, penalty_punish: int = 0,
+                  client_id: str | None = None) -> dict:
     """
     Validate, compute points, and persist a new hand.
     Only entries for active players should be passed in.
@@ -115,27 +123,41 @@ def finalize_hand(game_id: int, raw_entries: list[dict], better_game: bool = Fal
     raw_entries: list of dicts: player_id, status, maal, is_winner, [is_punished]
     better_game: if True, all points are doubled
     penalty_seen / penalty_unseen: per-game configurable penalties
+    client_id:   id generated on the phone. Saving the same client_id twice
+                 (e.g. a retry after a timeout) returns the hand saved the
+                 first time instead of creating a duplicate.
     """
+    if client_id and (existing := hand_id_by_client_id(game_id, client_id)):
+        return get_hand(existing)
+
     entries = compute_points(raw_entries, better_game=better_game,
                              penalty_seen=penalty_seen, penalty_unseen=penalty_unseen,
                              duplee_bonus=duplee_bonus, penalty_punish=penalty_punish)
 
-    with db() as cur:
-        cur.execute(
-            "SELECT COALESCE(MAX(hand_number), 0) + 1 AS next_num FROM hands WHERE game_id = %s",
-            (game_id,),
-        )
-        hand_number = cur.fetchone()["next_num"]
+    try:
+        with db() as cur:
+            cur.execute(
+                "SELECT COALESCE(MAX(hand_number), 0) + 1 AS next_num FROM hands WHERE game_id = %s",
+                (game_id,),
+            )
+            hand_number = cur.fetchone()["next_num"]
 
-        hand = insert_returning(
-            cur,
-            sql_pg="INSERT INTO hands (game_id, hand_number, better_game) VALUES (%s, %s, %s) RETURNING id, hand_number, better_game, played_at",
-            sql_sqlite="INSERT INTO hands (game_id, hand_number, better_game) VALUES (%s, %s, %s)",
-            params=(game_id, hand_number, bool_val(better_game)),
-        )
-        hand["better_game"] = bool(hand.get("better_game", better_game))
-        _insert_entries(cur, hand["id"], entries)
-        hand["entries"] = _fetch_hand_entries(cur, hand["id"])
+            hand = insert_returning(
+                cur,
+                sql_pg="INSERT INTO hands (game_id, hand_number, better_game, client_id) VALUES (%s, %s, %s, %s) RETURNING id, hand_number, better_game, played_at",
+                sql_sqlite="INSERT INTO hands (game_id, hand_number, better_game, client_id) VALUES (%s, %s, %s, %s)",
+                params=(game_id, hand_number, bool_val(better_game), client_id),
+            )
+            hand.pop("client_id", None)
+            hand["better_game"] = bool(hand.get("better_game", better_game))
+            _insert_entries(cur, hand["id"], entries)
+            hand["entries"] = _fetch_hand_entries(cur, hand["id"])
+    except Exception:
+        # Two copies of the same hand raced each other: the other one won the
+        # unique index, so return it. Anything else is a real error.
+        if client_id and (existing := hand_id_by_client_id(game_id, client_id)):
+            return get_hand(existing)
+        raise
     return hand
 
 

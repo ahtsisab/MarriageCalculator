@@ -4,7 +4,7 @@ Token-based auth: server issues a signed token on login; client sends it
 as "Authorization: Bearer <token>" — no cookies, works on Safari iOS.
 """
 
-import hmac, hashlib, base64, json, time, os, threading
+import hmac, hashlib, base64, json, time, os, re, threading
 from flask import Blueprint, request, jsonify, g
 from game_model import (create_game, list_games, get_game, get_scoreboard,
                          add_player, set_player_active, delete_game, end_game, resume_game,
@@ -12,7 +12,8 @@ from game_model import (create_game, list_games, get_game, get_scoreboard,
                          get_game_members, user_can_access, user_can_edit, set_member_admin,
                          rename_player, delete_player, update_game_settings,
                          get_player_game_id, player_suggestions)
-from hand_model import finalize_hand, replace_hand, get_hand, is_last_hand, delete_hand
+from hand_model import (finalize_hand, replace_hand, get_hand, is_last_hand, delete_hand,
+                        hand_id_by_client_id)
 from user_model import register, login, change_pin
 from database import db
 
@@ -476,19 +477,31 @@ def route_finalize_hand(game_id):
     game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _require_editor(game)): return e
-    if not game.get("is_active", True):
-        return _err("This game has ended. No more hands can be added.", 400)
 
     data = request.get_json(force=True)
+    client_id = data.get("client_id")
+    if client_id is not None and not _valid_client_id(client_id):
+        return _err("client_id must be 1-64 letters, digits, '-' or '_'.")
+    # A retry of a hand that was already saved succeeds even if the game has
+    # ended since — the first attempt got in before it did.
+    if client_id and (existing := hand_id_by_client_id(game_id, client_id)):
+        return jsonify(get_hand(existing)), 200
+
+    if not game.get("is_active", True):
+        return _err("This game has ended. No more hands can be added.", 400)
     raw_entries, err = _validate_entries(data.get("entries", []), game)
     if err: return err
 
     try:
         hand = finalize_hand(game_id, raw_entries, better_game=bool(data.get("better_game", False)),
-                             **_scoring_settings(game))
+                             client_id=client_id, **_scoring_settings(game))
     except ValueError as exc:
         return _err(str(exc))
     return jsonify(hand), 201
+
+
+def _valid_client_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) is not None
 
 
 def _scoring_settings(game: dict) -> dict:

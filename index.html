@@ -435,6 +435,14 @@ label {
 .maal-label { font-family: 'DM Mono', monospace; font-size: 9px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-dim); white-space: nowrap; }
 .maal-input { width: 58px !important; text-align: right; font-family: 'DM Mono', monospace; font-size: 14px; padding: 5px 7px !important; }
 
+/* ── Pending-sync status line ── */
+.sync-status {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: -4px 0 12px; padding: 8px 12px; border-radius: 8px;
+  background: rgba(201,168,76,.08); border: 1px dashed var(--gold-dim);
+  font-family: 'DM Mono', monospace; font-size: 11px; color: var(--gold);
+}
+
 /* ── Better Game toggle ── */
 .better-game-toggle {
   display: flex; align-items: center; gap: 12px;
@@ -918,6 +926,7 @@ body {
           <button class="btn-primary btn-sm" id="add-hand-btn" onclick="showAddHand()">+ Add Hand</button>
         </div>
       </div>
+      <div id="sync-status" class="sync-status" hidden></div>
       <div id="scoreboard-full">
       <div class="scoreboard-wrap">
         <table class="score-table">
@@ -1273,9 +1282,16 @@ async function apiFetch(url, opts = {}) {
   const token = localStorage.getItem(STORAGE_TOKEN);
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers['Authorization'] = `Bearer ${token}`;
+  // A network failure (offline, timeout) makes fetch throw an error with no
+  // .status; server responses that aren't OK throw with .status set.
   const res = await fetch(API + url, { headers, ...opts });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'API error');
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* not JSON, e.g. a proxy error page */ }
+  if (!res.ok) {
+    const err = new Error(data?.error || `Server error (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 function fmtDate(iso) {
@@ -1375,6 +1391,7 @@ function _handleAuthResponse(resp) {
   renderUserBadge();
   showScreen('screen-home');
   _consumePendingJoin();
+  _flushOutbox();   // e.g. hands queued before the session expired
 }
 
 async function doLogin() {
@@ -1657,8 +1674,9 @@ async function openGame(gameId) {
       apiFetch(`/games/${gameId}/scoreboard`),
     ]);
     currentGame = game;
-    currentGame._lastBoard = board;
     _adminMode  = false;
+    _applyPendingPlayerChanges(currentGame);
+    _setBoard(board);           // server data + any hands still waiting on this device
     // Only reset collapsed state when opening a fresh/different game
     if (game.id !== _lastOpenedGameId) {
       _scoreboardCollapsed = false;
@@ -1674,9 +1692,11 @@ async function openGame(gameId) {
     _renderGameBreadcrumb(game.name);
     document.getElementById('new-player-name').value = '';
 
-    renderScoreboard(game.players, board);
+    renderScoreboard(game.players, currentGame._lastBoard);
     _applyGameStateUI();
+    _renderSyncStatus();
     showScreen('screen-game');
+    _flushOutbox();
     _startAutoRefresh();
   } catch(e) { alert('Could not load game: ' + e.message); }
   finally { loading(false); }
@@ -1756,37 +1776,23 @@ function renderPlayerRoster(players, canEdit, board) {
 
 async function _refreshGameView() {
   const board = await apiFetch(`/games/${currentGame.id}/scoreboard`);
-  currentGame._lastBoard = board;
-  renderPlayerRoster(currentGame.players, _canEditGame(), board);
-  renderScoreboard(currentGame.players, board);
-  return board;
+  _setBoard(board);
+  renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
+  renderScoreboard(currentGame.players, currentGame._lastBoard);
+  return currentGame._lastBoard;
 }
 
-async function togglePlayerActive(pid, currently) {
-  // Optimistic: flip immediately in local state and re-render
+// Switching a player on/off and renaming go through the outbox like hands:
+// applied on screen at once, saved on the device, synced in order.
+function togglePlayerActive(pid, currently) {
   const p = currentGame.players.find(p => p.id === pid);
   if (!p) return;
-  const newActive = !currently;
-
-  // Enforce min-2-active rule client-side before optimistic flip
   const activeCount = currentGame.players.filter(p => p.is_active).length;
   if (currently && activeCount <= MIN_PLAYERS) { showError('add-player-error', `At least ${MIN_PLAYERS} players must be active.`); return; }
   if (!currently && activeCount >= MAX_PLAYERS) { showError('add-player-error', `Maximum ${MAX_PLAYERS} active players.`); return; }
 
-  p.is_active = newActive;
-  renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
-
-  // Background sync
-  try {
-    const updated = await apiFetch(`/players/${pid}`, { method:'PATCH', body: JSON.stringify({ is_active: newActive }) });
-    p.is_active = updated.is_active; // confirm from server
-    renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
-  } catch(e) {
-    // Roll back
-    p.is_active = currently;
-    renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
-    _showSyncError(e.message);
-  }
+  p.is_active = !currently;
+  _queuePlayerChange({ kind: 'player-active', playerId: pid, value: !currently, prev: currently, label: p.name });
 }
 
 function _playerName(pid) {
@@ -1800,15 +1806,47 @@ function startRenamePlayer(pid) {
   doRenamePlayer(pid, newName.trim());
 }
 
-async function doRenamePlayer(pid, name) {
-  loading(true);
-  try {
-    const player = await apiFetch(`/players/${pid}/name`, { method:'PUT', body: JSON.stringify({ name }) });
-    const p = currentGame.players.find(p => p.id === pid);
-    if (p) p.name = player.name;
-    await _refreshGameView();
-  } catch(e) { alert('Could not rename: ' + e.message); }
-  finally { loading(false); }
+function doRenamePlayer(pid, name) {
+  const p = currentGame.players.find(p => p.id === pid);
+  if (!p) return;
+  if (currentGame.players.some(o => o.id !== pid && o.name.toLowerCase() === name.toLowerCase())) {
+    alert(`A player named "${name}" is already in this game.`);
+    return;
+  }
+  const prev = p.name;
+  p.name = name;
+  _queuePlayerChange({ kind: 'player-rename', playerId: pid, value: name, prev, label: prev });
+}
+
+function _queuePlayerChange({ kind, playerId, value, prev, label }) {
+  // A newer change to the same player replaces an older one still waiting
+  // (unless that one is being sent right now)
+  _outbox = _outbox.filter(o => !(o.kind === kind && o.playerId === playerId && o.id !== _inFlightOpId));
+  _outbox.push({ id: _newClientId(), userId: currentUser.id, gameId: currentGame.id,
+                 kind, playerId, value, prev, label });
+  _saveOutbox();
+  renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
+  renderScoreboard(currentGame.players, currentGame._lastBoard);  // names appear in the scoreboard
+  _renderSyncStatus();
+  _flushOutbox();
+}
+
+// Re-apply this device's waiting roster changes on top of freshly loaded players
+function _applyPendingPlayerChanges(game) {
+  for (const op of _pendingOpsFor(game.id)) {
+    const p = game.players.find(p => p.id === op.playerId);
+    if (!p) continue;
+    if (op.kind === 'player-active') p.is_active = op.value;
+    if (op.kind === 'player-rename') p.name = op.value;
+  }
+}
+
+// Adding/deleting players needs the server right away (a new player has no id
+// until the server creates one), so explain that instead of a cryptic error
+function _needsConnectionMsg(action, err) {
+  return (!err.status || !navigator.onLine)
+    ? `${action} needs a connection. Try again when you're back online.`
+    : err.message;
 }
 
 async function doDeletePlayer(pid) {
@@ -1818,7 +1856,7 @@ async function doDeletePlayer(pid) {
     await apiFetch(`/players/${pid}`, { method:'DELETE' });
     currentGame.players = currentGame.players.filter(p => p.id !== pid);
     await _refreshGameView();
-  } catch(e) { alert('Could not delete: ' + e.message); }
+  } catch(e) { alert(_needsConnectionMsg('Deleting a player', e)); }
   finally { loading(false); }
 }
 
@@ -1836,7 +1874,7 @@ async function addPlayer() {
     currentGame.players.push(player);
     document.getElementById('new-player-name').value = '';
     await _refreshGameView();
-  } catch(e) { showError('add-player-error', e.message); }
+  } catch(e) { showError('add-player-error', _needsConnectionMsg('Adding a player', e)); }
   finally { loading(false); }
 }
 
@@ -1846,9 +1884,10 @@ async function refreshScoreboard() {
   if (btn) { btn.style.opacity = '.4'; btn.style.pointerEvents = 'none'; }
   try {
     const board = await apiFetch(`/games/${currentGame.id}/scoreboard`);
-    currentGame._lastBoard = board;
-    renderPlayerRoster(currentGame.players, _canEditGame(), board);
-    renderScoreboard(currentGame.players, board);
+    _setBoard(board);
+    renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
+    renderScoreboard(currentGame.players, currentGame._lastBoard);
+    _renderSyncStatus();
   } catch(e) { /* silent on auto-refresh; manual refresh shows alert below */ throw e; }
   finally {
     if (btn) { btn.style.opacity = ''; btn.style.pointerEvents = ''; }
@@ -1927,7 +1966,8 @@ function handCells(players, hand) {
 
 function handLabel(hand) {
   const bb = hand.better_game ? `<span class="better-badge">2×</span>` : '';
-  return `<td class="hand-label">${hand.hand_number}${bb} <span style="color:var(--text-mute);font-size:9px">▸</span></td>`;
+  const pending = hand._pending ? ` <span title="Saved on this device — waiting to sync" style="font-size:10px">⏳</span>` : '';
+  return `<td class="hand-label">${hand.hand_number}${bb}${pending} <span style="color:var(--text-mute);font-size:9px">▸</span></td>`;
 }
 
 function renderCondensedScoreboard(players, board) {
@@ -2098,12 +2138,209 @@ function setMaal(idx, val) {
 }
 let _editingHandId = null;
 
-// ── Optimistic sync queue ─────────────────────────────────────────────────────
-// Hands are submitted optimistically: UI updates immediately, server sync
-// happens in the background. A sequential queue ensures hand ordering is
-// preserved even if the user submits another hand before the first syncs.
-let _syncQueue = Promise.resolve();  // chain of sequential server submissions
-let _syncError = null;               // pending sync error banner el
+// ── Outbox: hands saved on this device until the server confirms them ─────────
+// Every new or edited hand goes into a queue in localStorage, so it survives
+// weak signal, reloads and the phone killing the tab. The queue is sent in
+// order; network/server hiccups are retried with backoff (and immediately when
+// the phone comes back online). Only a definite rejection from the server
+// (e.g. the game was ended) drops a hand, with a message saying so.
+// New hands carry a client_id, so a retry after a lost response can't create
+// a duplicate — the server returns the hand it already saved.
+//
+// Pending hands are never written into the server's scoreboard data; instead
+// _setBoard() keeps the server copy in currentGame._serverBoard and builds
+// currentGame._lastBoard = server data + pending hands, every time.
+const STORAGE_OUTBOX = 'mc-outbox';
+// Ops: hands  { id, userId, gameId, kind:'add'|'edit', handId, handNumber, payload, entries, betterGame }
+//      roster { id, userId, gameId, kind:'player-active'|'player-rename', playerId, value, prev, label }
+let _outbox      = _loadOutbox();
+let _flushing    = false;
+let _inFlightOpId = null;           // op currently being sent (never coalesced away)
+let _retryTimer  = null;
+let _retryDelay  = 0;               // ms; doubles on each failed attempt, up to a minute
+
+function _loadOutbox() {
+  try { return JSON.parse(localStorage.getItem(STORAGE_OUTBOX)) || []; } catch (_) { return []; }
+}
+function _saveOutbox() {
+  try { localStorage.setItem(STORAGE_OUTBOX, JSON.stringify(_outbox)); } catch (_) { /* storage full / private mode */ }
+}
+function _myOps()            { return _outbox.filter(op => op.userId === currentUser?.id); }
+function _pendingOpsFor(gid) { return _myOps().filter(op => op.gameId === gid); }
+function _removeOp(id)       { _outbox = _outbox.filter(op => op.id !== id); _saveOutbox(); }
+const _isHandOp = op => op.kind === 'add' || op.kind === 'edit';
+
+function _newClientId() {
+  if (window.crypto?.randomUUID) return crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+// Worth retrying: no response at all (offline/timeout), server errors, throttling
+function _isTransient(err) {
+  return !err.status || err.status >= 500 || err.status === 429 || err.status === 408;
+}
+
+// Server scoreboard + this device's pending hands for that game
+function _withPending(gameId, server) {
+  const hands  = [...(server?.hands || [])];
+  const totals = { ...(server?.totals || {}) };
+  const add = (hand, sign) => (hand.entries || []).forEach(e => {
+    totals[e.player_id] = (totals[e.player_id] ?? 0) + sign * e.points;
+  });
+  for (const op of _pendingOpsFor(gameId).filter(_isHandOp)) {
+    let num;
+    if (op.kind === 'edit') {
+      const i = hands.findIndex(h => h.id === op.handId);
+      if (i >= 0) { add(hands[i], -1); num = hands[i].hand_number; hands.splice(i, 1); }
+      else num = op.handNumber;
+    } else {
+      num = (hands.length ? Math.max(...hands.map(h => h.hand_number)) : 0) + 1;
+    }
+    const pending = { id: `pending-${op.id}`, hand_number: num, better_game: op.betterGame,
+                      entries: op.entries, _pending: true };
+    hands.push(pending);
+    add(pending, +1);
+  }
+  hands.sort((a, b) => a.hand_number - b.hand_number);
+  return { ...server, hands, totals };
+}
+
+// Store fresh server data for the current game and rebuild the merged view
+function _setBoard(serverBoard) {
+  if (!currentGame) return;
+  serverBoard = serverBoard || { hands: [], totals: {} };
+  // A pending new hand that already shows up on the server was saved (we just
+  // never got the reply) — it's done.
+  const savedIds = new Set(serverBoard.hands.map(h => h.client_id).filter(Boolean));
+  const before = _outbox.length;
+  _outbox = _outbox.filter(op => !(op.kind === 'add' && op.gameId === currentGame.id && savedIds.has(op.id)));
+  if (_outbox.length !== before) _saveOutbox();
+
+  currentGame._serverBoard = serverBoard;
+  currentGame._lastBoard   = _withPending(currentGame.id, serverBoard);
+}
+
+// After the server confirms a hand, fold its reply into the server copy so the
+// view is right even if the follow-up refresh fails
+function _applySavedHand(op, saved) {
+  if (currentGame?.id !== op.gameId || !currentGame._serverBoard || !saved?.id) return;
+  const sb = currentGame._serverBoard;
+  const hands  = sb.hands.filter(h => h.id !== saved.id);
+  const totals = {};
+  hands.push({ ...saved, client_id: op.kind === 'add' ? op.id : saved.client_id });
+  hands.sort((a, b) => a.hand_number - b.hand_number);
+  hands.forEach(h => (h.entries || []).forEach(e => { totals[e.player_id] = (totals[e.player_id] ?? 0) + e.points; }));
+  currentGame._serverBoard = { ...sb, hands, totals };
+}
+
+function _rerenderCurrentGame() {
+  if (!currentGame) return;
+  currentGame._lastBoard = _withPending(currentGame.id, currentGame._serverBoard);
+  if (document.getElementById('screen-game')?.classList.contains('active')) {
+    renderScoreboard(currentGame.players, currentGame._lastBoard);
+    renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
+  }
+}
+
+// Send queued hands, oldest first, one at a time
+async function _flushOutbox() {
+  if (_flushing || !currentUser) return;
+  clearTimeout(_retryTimer); _retryTimer = null;
+  _flushing = true;
+  _renderSyncStatus();
+  const touchedGames = new Set();
+  try {
+    for (let op = _myOps()[0]; op; op = _myOps()[0]) {
+      _inFlightOpId = op.id;
+      try {
+        const saved = await _sendOp(op);
+        if (_isHandOp(op)) _applySavedHand(op, saved);
+        _removeOp(op.id);
+        touchedGames.add(op.gameId);
+        _retryDelay = 0;
+      } catch (err) {
+        if (err.status === 401) {          // token expired: keep everything, ask to sign in
+          _showSyncError('You were signed out. Sign in again to sync the hands saved on this device.');
+          break;
+        }
+        if (_isTransient(err)) {           // keep it; try again later
+          _retryDelay = Math.min(60000, Math.max(2000, _retryDelay * 2));
+          _retryTimer = setTimeout(_flushOutbox, _retryDelay);
+          break;
+        }
+        _removeOp(op.id);                  // the server said no for good
+        touchedGames.add(op.gameId);
+        _undoRosterOp(op);
+        _showSyncError(`${_describeOp(op)} wasn't saved: ${err.message}`);
+      }
+    }
+  } finally {
+    _flushing = false;
+    _inFlightOpId = null;
+    _renderSyncStatus();
+  }
+  if (currentGame && touchedGames.has(currentGame.id)) {
+    _rerenderCurrentGame();
+    try {                                   // pick up anything others added meanwhile
+      const fresh = await apiFetch(`/games/${currentGame.id}/scoreboard`);
+      _setBoard(fresh);
+      _rerenderCurrentGame();
+    } catch (_) { /* the next refresh will catch up */ }
+  }
+}
+
+function _sendOp(op) {
+  const send = (url, method, body) => apiFetch(url, { method, body: JSON.stringify(body) });
+  switch (op.kind) {
+    case 'add':           return send(`/games/${op.gameId}/hands`, 'POST', { ...op.payload, client_id: op.id });
+    case 'edit':          return send(`/hands/${op.handId}`, 'PUT', op.payload);
+    case 'player-active': return send(`/players/${op.playerId}`, 'PATCH', { is_active: op.value });
+    case 'player-rename': return send(`/players/${op.playerId}/name`, 'PUT', { name: op.value });
+  }
+  return Promise.reject(Object.assign(new Error('Unknown change'), { status: 400 }));
+}
+
+function _describeOp(op) {
+  switch (op.kind) {
+    case 'player-active': return `Switching ${op.label} ${op.value ? 'on' : 'off'}`;
+    case 'player-rename': return `Renaming ${op.label} to ${op.value}`;
+    default:              return `Hand ${op.handNumber}`;
+  }
+}
+
+// A rejected roster change: put the player back how they were (unless a newer
+// change has already replaced the value on screen)
+function _undoRosterOp(op) {
+  if (_isHandOp(op) || currentGame?.id !== op.gameId) return;
+  const p = currentGame.players.find(p => p.id === op.playerId);
+  if (!p) return;
+  if (op.kind === 'player-active' && p.is_active === op.value) p.is_active = op.prev;
+  if (op.kind === 'player-rename' && p.name === op.value)      p.name = op.prev;
+}
+
+// "N hands waiting to sync" line above the scoreboard
+function _renderSyncStatus() {
+  const el = document.getElementById('sync-status');
+  if (!el) return;
+  const ops = currentGame && !_adminMode ? _pendingOpsFor(currentGame.id) : [];
+  const n = ops.length;
+  el.hidden = n === 0;
+  if (!n) return;
+  const nh = ops.filter(_isHandOp).length, nr = n - nh;
+  const hands = [nh && `${nh} hand${nh !== 1 ? 's' : ''}`, nr && `${nr} player change${nr !== 1 ? 's' : ''}`]
+    .filter(Boolean).join(' and ');
+  let msg;
+  if (!navigator.onLine)  msg = `Offline — ${hands} saved on this device. They'll sync when you're back online.`;
+  else if (_flushing)     msg = `Syncing ${hands}…`;
+  else if (_retryTimer)   msg = `${hands} waiting to sync — weak connection, retrying.`;
+  else                    msg = `${hands} waiting to sync.`;
+  el.innerHTML = `<span>⏳ ${msg}</span>` +
+    (_flushing ? '' : `<button class="btn-ghost btn-sm" onclick="_flushOutbox()" style="min-height:0;padding:4px 8px">Retry now</button>`);
+}
+
+window.addEventListener('online',  () => { _renderSyncStatus(); _flushOutbox(); });
+window.addEventListener('offline', _renderSyncStatus);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) _flushOutbox(); });
 
 function _showSyncError(msg) {
   let banner = document.getElementById('sync-error-banner');
@@ -2116,7 +2353,7 @@ function _showSyncError(msg) {
       justify-content:space-between;gap:10px;box-shadow:0 4px 20px rgba(0,0,0,.4)`;
     document.body.appendChild(banner);
   }
-  banner.innerHTML = `<span>⚠ Sync failed: ${esc(msg)}</span>
+  banner.innerHTML = `<span>⚠ ${esc(msg)}</span>
     <button onclick="document.getElementById('sync-error-banner').remove()"
       style="background:none;border:none;color:#fff;font-size:16px;cursor:pointer;min-height:0;padding:0">✕</button>`;
 }
@@ -2217,8 +2454,7 @@ async function finalizeHand() {
     entries: handEntries.map(e => ({ player_id:e.player_id, status:e.status, maal: e.maal ?? 0, is_winner:e.is_winner, is_punished: !!e.is_punished })),
   };
 
-  // ── Optimistic update ──────────────────────────────────────────────────────
-  // Compute points locally and patch the board immediately
+  // Score it on the phone so it appears instantly, then queue it in the outbox
   const scored = _computePointsLocally(
     handEntries.map(e => ({ ...e, maal: e.maal ?? 0 })),
     isBetterGame,
@@ -2227,72 +2463,29 @@ async function finalizeHand() {
     currentGame.duplee_bonus   ?? 0,
     currentGame.penalty_punish ?? 15,
   );
-  const board = currentGame._lastBoard || { hands: [], totals: {} };
-  const addPoints = (hand, sign) => (hand?.entries || []).forEach(e => {
-    board.totals[e.player_id] = (board.totals[e.player_id] ?? 0) + sign * e.points;
-  });
+  const shown    = currentGame._lastBoard?.hands || [];
+  const oldHand  = editingId ? shown.find(h => h.id === editingId) : null;
+  const handNumber = oldHand ? oldHand.hand_number
+    : (shown.length ? Math.max(...shown.map(h => h.hand_number)) : 0) + 1;
 
-  // When editing, take the old hand (and its points) out; keep it so a failed
-  // save can put it back. The server replaces it atomically, so it's never lost.
-  const oldHand = editingId ? board.hands.find(h => h.id === editingId) : null;
-  if (oldHand) {
-    board.hands = board.hands.filter(h => h !== oldHand);
-    addPoints(oldHand, -1);
-  }
-  const handNum = oldHand ? oldHand.hand_number
-    : (board.hands.length ? Math.max(...board.hands.map(h => h.hand_number)) : 0) + 1;
-
-  const optimisticHand = {
-    id: `opt-${Date.now()}`, hand_number: handNum,
-    better_game: isBetterGame, played_at: new Date().toISOString(),
+  _outbox.push({
+    id: _newClientId(), userId: currentUser.id, gameId,
+    kind: editingId ? 'edit' : 'add', handId: editingId, handNumber,
+    payload, betterGame: isBetterGame,
     entries: scored.map(e => ({
       player_id: e.player_id, player_name: e.name,
-      status: e.status, maal: e.maal, points: e.points, is_winner: e.is_winner,
-      is_punished: !!e.is_punished,
+      status: e.status, maal: e.maal, points: e.points,
+      is_winner: e.is_winner, is_punished: !!e.is_punished,
     })),
-    _optimistic: true,
-  };
-  board.hands.push(optimisticHand);
-  addPoints(optimisticHand, +1);
-  currentGame._lastBoard = board;
+  });
+  _saveOutbox();
 
-  // Navigate immediately — user sees result now
+  // Show it right away, then send in the background
+  currentGame._lastBoard = _withPending(gameId, currentGame._serverBoard);
   document.querySelector('#screen-add-hand h2').innerHTML = `<span class="suit">♦</span> Add Hand`;
   goToCurrentGameInPlace();
-
-  // ── Background sync (sequential queue) ────────────────────────────────────
-  _syncQueue = _syncQueue.then(async () => {
-    try {
-      if (editingId) await apiFetch(`/hands/${editingId}`, { method: 'PUT', body: JSON.stringify(payload) });
-      else           await apiFetch(`/games/${gameId}/hands`, { method: 'POST', body: JSON.stringify(payload) });
-    } catch(err) {
-      // Roll back: drop the optimistic hand and, if editing, restore the original
-      if (currentGame?.id === gameId && currentGame._lastBoard === board) {
-        board.hands = board.hands.filter(h => h !== optimisticHand);
-        addPoints(optimisticHand, -1);
-        if (oldHand) {
-          board.hands.push(oldHand);
-          board.hands.sort((a, b) => a.hand_number - b.hand_number);
-          addPoints(oldHand, +1);
-        }
-        if (document.getElementById('screen-game')?.classList.contains('active')) {
-          renderScoreboard(currentGame.players, currentGame._lastBoard);
-        }
-      }
-      _showSyncError(err.message);
-      return;
-    }
-    // Saved — quietly refresh to get canonical data (a failure here just
-    // leaves the optimistic view until the next refresh; nothing to roll back)
-    if (currentGame?.id !== gameId) return;
-    try {
-      const fresh = await apiFetch(`/games/${gameId}/scoreboard`);
-      currentGame._lastBoard = fresh;
-      if (document.getElementById('screen-game')?.classList.contains('active')) {
-        renderScoreboard(currentGame.players, fresh);
-      }
-    } catch(_) { /* next manual/auto refresh will fix it */ }
-  });
+  _renderSyncStatus();
+  _flushOutbox();
 }
 
 // ── End Game / Settlement ─────────────────────────────────────────────────────
@@ -2316,6 +2509,12 @@ function _computeSettlements(players, totals, stake) {
 }
 
 function showEndGame() {
+  const waiting = _pendingOpsFor(currentGame.id).length;
+  if (waiting) {
+    alert(`${waiting} change${waiting !== 1 ? 's are' : ' is'} still waiting to sync. End the game once ${waiting !== 1 ? 'they have' : 'it has'} been saved.`);
+    _flushOutbox();
+    return;
+  }
   if (!currentGame._lastBoard?.hands?.length) { alert('No hands have been played yet.'); return; }
   document.getElementById('end-game-confirm-overlay').classList.add('visible');
 }
@@ -2771,7 +2970,8 @@ async function adminOpenGame(gameId, userId) {
     if (!boardRes.ok) throw new Error(board.error || 'Failed to load scoreboard');
 
     currentGame = { ...game, is_owner: false, can_edit: false };  // read-only view
-    currentGame._lastBoard = board;
+    currentGame._serverBoard = board;   // no pending-hand merge in the admin view
+    currentGame._lastBoard   = board;
     _adminMode  = true;
     _scoreboardCollapsed = false;
     document.getElementById('scoreboard-full').style.display      = '';
@@ -2782,8 +2982,9 @@ async function adminOpenGame(gameId, userId) {
     document.getElementById('hand-game-breadcrumb').textContent  = game.name;
     _renderGameBreadcrumb(game.name);
     document.getElementById('new-player-name').value = '';
-    renderScoreboard(game.players, board);
+    renderScoreboard(game.players, currentGame._lastBoard);
     _applyGameStateUI();
+    _renderSyncStatus();
     showScreen('screen-game');
   } catch(e) { alert('Could not load game: ' + e.message); }
   finally { loading(false); }
@@ -2803,17 +3004,28 @@ async function adminOpenGame(gameId, userId) {
   // Token exists — show auth screen immediately so UI is never blocked,
   // then verify silently and navigate to home if valid.
   showScreen('screen-auth');
+  await _restoreSession();
+})();
+
+async function _restoreSession() {
   try {
     const user = await apiFetch('/auth/me');
     currentUser = { id: user.id, name: user.name, is_admin: !!user.is_admin };
     renderUserBadge();
     showScreen('screen-home');
     _consumePendingJoin();
-  } catch(_) {
-    // Token expired or invalid — stay on auth screen
-    localStorage.removeItem(STORAGE_TOKEN);
+    _flushOutbox();              // send any hands left over from last time
+  } catch (err) {
+    if (err.status === 401) {    // token expired or invalid — sign in again
+      localStorage.removeItem(STORAGE_TOKEN);
+      return;
+    }
+    // No connection: keep the token (and any hands saved on this device) and
+    // try again as soon as the phone is back online.
+    showError('login-error', "Can't reach the server. Will reconnect automatically when you're back online.");
+    window.addEventListener('online', _restoreSession, { once: true });
   }
-})();
+}
 </script>
 </body>
 </html>

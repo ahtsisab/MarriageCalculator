@@ -211,7 +211,7 @@ def get_scoreboard(game_id: int) -> dict:
     with db() as cur:
         # Single query: join hands → hand_entries → players, ordered for easy grouping
         cur.execute("""
-            SELECT h.id AS hand_id, h.hand_number, h.better_game, h.played_at,
+            SELECT h.id AS hand_id, h.hand_number, h.better_game, h.played_at, h.client_id,
                    he.player_id, he.status, he.maal, he.points, he.is_winner, he.is_punished,
                    p.name AS player_name, p.position
             FROM hands h
@@ -234,6 +234,7 @@ def get_scoreboard(game_id: int) -> dict:
                 "hand_number": r["hand_number"],
                 "better_game": bool(r["better_game"]),
                 "played_at":   r["played_at"],
+                "client_id":   r["client_id"],   # lets the phone match its pending hands
                 "entries":     [],
             }
         if r["player_id"] is not None:

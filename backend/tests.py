@@ -380,6 +380,39 @@ class TestRoutes(unittest.TestCase):
         h2 = self.client.put(f"/api/hands/{h['id']}", json=resubmit, headers=self.headers).get_json()
         self.assertEqual([e["points"] for e in h2["entries"]], [e["points"] for e in h["entries"]])
 
+    def test_retried_hand_with_same_client_id_is_saved_once(self):
+        g = self._create_game()
+        body = {**self._hand(g), "client_id": "phone-abc-123"}
+        r1 = self.client.post(f"/api/games/{g['id']}/hands", json=body, headers=self.headers)
+        r2 = self.client.post(f"/api/games/{g['id']}/hands", json=body, headers=self.headers)
+        self.assertEqual(r1.status_code, 201)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r1.get_json()["id"], r2.get_json()["id"])
+        board = self.client.get(f"/api/games/{g['id']}/scoreboard", headers=self.headers).get_json()
+        self.assertEqual(len(board["hands"]), 1)
+        # A different client_id is a different hand
+        r3 = self.client.post(f"/api/games/{g['id']}/hands", json={**body, "client_id": "phone-xyz"}, headers=self.headers)
+        self.assertEqual(r3.status_code, 201)
+        self.assertNotEqual(r3.get_json()["id"], r1.get_json()["id"])
+
+    def test_retry_succeeds_after_game_ended(self):
+        g = self._create_game()
+        body = {**self._hand(g), "client_id": "late-retry-1"}
+        first = self.client.post(f"/api/games/{g['id']}/hands", json=body, headers=self.headers).get_json()
+        self.client.post(f"/api/games/{g['id']}/end", headers=self.headers)
+        r = self.client.post(f"/api/games/{g['id']}/hands", json=body, headers=self.headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["id"], first["id"])
+        # ...but a genuinely new hand is still refused
+        r = self.client.post(f"/api/games/{g['id']}/hands", json={**body, "client_id": "new-one"}, headers=self.headers)
+        self.assertEqual(r.status_code, 400)
+
+    def test_invalid_client_id_rejected(self):
+        g = self._create_game()
+        for bad in ["", "has space", "x" * 65, 123]:
+            r = self.client.post(f"/api/games/{g['id']}/hands", json={**self._hand(g), "client_id": bad}, headers=self.headers)
+            self.assertEqual(r.status_code, 400, repr(bad))
+
     def test_hand_rejects_foreign_or_duplicate_players(self):
         g, other = self._create_game(), self._create_game()
         bad = self._hand(g); bad["entries"][2]["player_id"] = other["players"][0]["id"]

@@ -227,6 +227,7 @@ _SCHEMA_PG = [
         hand_number INTEGER NOT NULL,
         better_game BOOLEAN DEFAULT FALSE,
         played_at   TIMESTAMPTZ DEFAULT NOW(),
+        client_id   TEXT,            -- set by the phone so retried saves are not duplicated
         UNIQUE(game_id, hand_number)
     )""",
     """CREATE TABLE IF NOT EXISTS hand_entries (
@@ -293,6 +294,7 @@ _SCHEMA_SQLITE = [
         hand_number INTEGER NOT NULL,
         better_game INTEGER DEFAULT 0,
         played_at   TEXT DEFAULT (datetime('now')),
+        client_id   TEXT,            -- set by the phone so retried saves are not duplicated
         UNIQUE(game_id, hand_number)
     )""",
     """CREATE TABLE IF NOT EXISTS hand_entries (
@@ -341,6 +343,9 @@ _MIGRATIONS_PG = [
     "ALTER TABLE games ADD COLUMN IF NOT EXISTS penalty_punish INTEGER DEFAULT 15",
     "ALTER TABLE hand_entries ADD COLUMN IF NOT EXISTS is_punished BOOLEAN NOT NULL DEFAULT FALSE",
     "ALTER TABLE game_members ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE hands ADD COLUMN IF NOT EXISTS client_id TEXT",
+    # Index lives here (not in the schema) so it runs after the column exists on old databases
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hands_client_id ON hands(game_id, client_id)",
     "UPDATE games SET allow_better_game = FALSE WHERE allow_better_game IS NULL",
     "UPDATE games SET penalty_seen = 3 WHERE penalty_seen IS NULL",
     "UPDATE games SET penalty_unseen = 10 WHERE penalty_unseen IS NULL",
@@ -370,6 +375,9 @@ _MIGRATIONS_SQLITE = [
     "ALTER TABLE games ADD COLUMN penalty_punish INTEGER DEFAULT 15",
     "ALTER TABLE hand_entries ADD COLUMN is_punished INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE game_members ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE hands ADD COLUMN client_id TEXT",
+    # Index lives here (not in the schema) so it runs after the column exists on old databases
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hands_client_id ON hands(game_id, client_id)",
     "UPDATE games SET allow_better_game = 0 WHERE allow_better_game IS NULL",
     "UPDATE games SET penalty_seen = 3 WHERE penalty_seen IS NULL",
     "UPDATE games SET penalty_unseen = 10 WHERE penalty_unseen IS NULL",
