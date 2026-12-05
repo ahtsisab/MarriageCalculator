@@ -446,6 +446,14 @@ label {
   font-family: 'DM Mono', monospace; font-size: 11px; color: var(--gold);
 }
 
+/* ── "Sign in to join" hint on the auth screen ── */
+.join-hint {
+  margin-bottom: 16px; padding: 10px 12px; border-radius: 8px;
+  background: rgba(201,168,76,.08); border: 1px solid var(--gold-dim);
+  font-size: 13px; line-height: 1.45; color: var(--text);
+}
+.join-hint strong { color: var(--gold); font-family: 'DM Mono', monospace; letter-spacing: 1px; }
+
 /* ── Better Game toggle ── */
 .better-game-toggle {
   display: flex; align-items: center; gap: 12px;
@@ -705,6 +713,7 @@ body {
   <!-- AUTH SCREEN -->
   <div id="screen-auth" class="screen active">
     <div class="card" data-suit="♥" style="max-width:420px;margin:0 auto;padding-top:28px">
+      <div id="join-hint" class="join-hint" hidden></div>
       <div class="auth-tabs">
         <button class="auth-tab active" id="tab-login" onclick="switchAuthTab('login')">Sign In</button>
         <button class="auth-tab" id="tab-register" onclick="switchAuthTab('register')">New User</button>
@@ -1785,6 +1794,14 @@ async function _refreshGameView() {
   return currentGame._lastBoard;
 }
 
+// After a roster change the server has already accepted: try to pick up the
+// fresh scoreboard, but if that fetch fails just redraw from what we have.
+// The change itself succeeded, so it must not be reported as an error.
+async function _refreshAfterRosterChange() {
+  try { await _refreshGameView(); }
+  catch (e) { _rerenderCurrentGame(); }
+}
+
 // Switching a player on/off and renaming go through the outbox like hands:
 // applied on screen at once, saved on the device, synced in order.
 function togglePlayerActive(pid, currently) {
@@ -1857,10 +1874,10 @@ async function doDeletePlayer(pid) {
   loading(true);
   try {
     await apiFetch(`/players/${pid}`, { method:'DELETE' });
-    currentGame.players = currentGame.players.filter(p => p.id !== pid);
-    await _refreshGameView();
-  } catch(e) { alert(_needsConnectionMsg('Deleting a player', e)); }
-  finally { loading(false); }
+  } catch(e) { loading(false); alert(_needsConnectionMsg('Deleting a player', e)); return; }
+  currentGame.players = currentGame.players.filter(p => p.id !== pid);
+  await _refreshAfterRosterChange();
+  loading(false);
 }
 
 async function addPlayer() {
@@ -1871,14 +1888,15 @@ async function addPlayer() {
   const activeCount = currentGame.players.filter(p => p.is_active).length;
   if (activeCount >= MAX_PLAYERS) { showError('add-player-error', `Already ${MAX_PLAYERS} active players. Deactivate one before adding more.`); return; }
   loading(true);
+  let player;
   try {
-    const player = await apiFetch(`/games/${currentGame.id}/players`, { method:'POST', body: JSON.stringify({ name }) });
-    player.is_active = true;
-    currentGame.players.push(player);
-    document.getElementById('new-player-name').value = '';
-    await _refreshGameView();
-  } catch(e) { showError('add-player-error', _needsConnectionMsg('Adding a player', e)); }
-  finally { loading(false); }
+    player = await apiFetch(`/games/${currentGame.id}/players`, { method:'POST', body: JSON.stringify({ name }) });
+  } catch(e) { loading(false); showError('add-player-error', _needsConnectionMsg('Adding a player', e)); return; }
+  player.is_active = true;
+  currentGame.players.push(player);
+  document.getElementById('new-player-name').value = '';
+  await _refreshAfterRosterChange();
+  loading(false);
 }
 
 async function refreshScoreboard() {
@@ -2838,12 +2856,25 @@ function _captureJoinParam() {
   history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
 }
 
+// Tell someone who opened an invite link while signed out why they're seeing
+// the sign-in screen, and that the join will happen once they're in.
+function _renderJoinHint() {
+  const el = document.getElementById('join-hint');
+  if (!el) return;
+  const code = sessionStorage.getItem(STORAGE_PENDING_JOIN);
+  el.hidden = !code;
+  el.innerHTML = code
+    ? `You've been invited to game <strong>${esc(code)}</strong>. Sign in, or create an account under <em>New User</em>, and you'll be added to it automatically.`
+    : '';
+}
+
 // Call once the user is signed in. Joins and opens the invited game; if that
 // fails (e.g. they own it, or the code is wrong), shows the Join dialog prefilled.
 async function _consumePendingJoin() {
   const code = sessionStorage.getItem(STORAGE_PENDING_JOIN);
   if (!code) return;
   sessionStorage.removeItem(STORAGE_PENDING_JOIN);
+  _renderJoinHint();
   try {
     const game = await apiFetch('/games/join', { method: 'POST', body: JSON.stringify({ code }) });
     openGame(game.id);
@@ -3002,7 +3033,7 @@ async function adminOpenGame(gameId, userId) {
   _captureJoinParam();  // remember ?join=CODE until the user is signed in
 
   const token = localStorage.getItem(STORAGE_TOKEN);
-  if (!token) { showScreen('screen-auth'); return; }
+  if (!token) { _renderJoinHint(); showScreen('screen-auth'); return; }
 
   // Token exists — show auth screen immediately so UI is never blocked,
   // then verify silently and navigate to home if valid.
@@ -3021,6 +3052,7 @@ async function _restoreSession() {
   } catch (err) {
     if (err.status === 401) {    // token expired or invalid — sign in again
       localStorage.removeItem(STORAGE_TOKEN);
+      _renderJoinHint();
       return;
     }
     // No connection: keep the token (and any hands saved on this device) and

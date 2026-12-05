@@ -1516,6 +1516,62 @@ class TestFrontendLogic(unittest.TestCase):
         self.assertEqual(self._q(ctx, "fresh.players.map(p => [p.name, p.is_active])"),
                          [["Ram", True], ["Shyamu", True], ["Hari", True]])
 
+    # ── Adding / deleting players ───────────────────────────────────────────
+    _ROSTER_FAKES = r"""
+        var els = { 'new-player-name': { value: '' } };
+        var document = { getElementById: id => els[id] || null };
+        var navigator = { onLine: true };
+        function loading() {} function confirm() { return true; }
+    """
+
+    def _roster(self):
+        ctx = self._ctx(self._OUTBOX_FNS + ["_refreshGameView", "_refreshAfterRosterChange",
+                                            "_needsConnectionMsg", "addPlayer", "doDeletePlayer", "_playerName"],
+                        self._OUTBOX_FAKES + self._ROSTER_FAKES)
+        ctx.eval("var _outbox = _loadOutbox();")
+        return ctx
+
+    def test_added_player_not_reported_as_failed_when_refresh_fails(self):
+        ctx = self._roster()
+        # The add succeeds; the scoreboard refresh after it gets no reply
+        ctx.eval("els['new-player-name'].value = 'Gita'; responses = [{ body: { id: 4, name: 'Gita' } }]")
+        ctx.eval("addPlayer()").get()
+        self.assertEqual(self._q(ctx, "errors"), [])
+        self.assertEqual(self._q(ctx, "currentGame.players.map(p => p.name)"), ["Ram", "Shyam", "Hari", "Gita"])
+        self.assertEqual(self._q(ctx, "els['new-player-name'].value"), "")
+
+    def test_failed_add_player_says_it_needs_a_connection(self):
+        ctx = self._roster()
+        ctx.eval("els['new-player-name'].value = 'Gita'; responses = []")  # no connection
+        ctx.eval("addPlayer()").get()
+        self.assertEqual(self._q(ctx, "errors"), ["Adding a player needs a connection. Try again when you're back online."])
+        self.assertEqual(len(self._q(ctx, "currentGame.players")), 3)
+        self.assertEqual(self._q(ctx, "els['new-player-name'].value"), "Gita")  # kept so they can retry
+
+    def test_deleted_player_not_reported_as_failed_when_refresh_fails(self):
+        ctx = self._roster()
+        ctx.eval("responses = [{ body: { ok: true } }]")
+        ctx.eval("doDeletePlayer(3)").get()
+        self.assertEqual(self._q(ctx, "errors"), [])
+        self.assertEqual(self._q(ctx, "currentGame.players.map(p => p.id)"), [1, 2])
+
+    # ── Invite-link hint on the sign-in screen ──────────────────────────────
+    def test_join_hint_shown_only_while_an_invite_is_waiting(self):
+        ctx = self._ctx(["esc", "_renderJoinHint"], r"""
+            var STORAGE_PENDING_JOIN = 'mc-pending-join', ss = {};
+            var sessionStorage = { getItem: k => ss[k] ?? null };
+            var hint = { hidden: true, innerHTML: '' };
+            var document = { getElementById: id => id === 'join-hint' ? hint : null };
+        """)
+        ctx.eval("_renderJoinHint()")
+        self.assertTrue(self._q(ctx, "hint.hidden"))
+        ctx.eval("ss['mc-pending-join'] = 'AB12C'; _renderJoinHint()")
+        self.assertFalse(self._q(ctx, "hint.hidden"))
+        self.assertIn("AB12C", self._q(ctx, "hint.innerHTML"))
+        ctx.eval("delete ss['mc-pending-join']; _renderJoinHint()")   # joined
+        self.assertTrue(self._q(ctx, "hint.hidden"))
+        self.assertEqual(self._q(ctx, "hint.innerHTML"), "")
+
 
 # ════════════════════════════════════════════════════════════════════════════
 # Run
