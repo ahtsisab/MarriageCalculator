@@ -65,6 +65,18 @@ class TestDatabase(unittest.TestCase):
         for col in ["stake_per_point", "currency", "allow_better_game", "penalty_seen", "penalty_unseen"]:
             self.assertIn(col, cols, f"Column '{col}' missing from games table")
 
+    def test_db_context_rolls_back_on_error(self):
+        """A failure inside `with db()` must not leave partial writes behind."""
+        import database
+        database.init_db()
+        with self.assertRaises(RuntimeError):
+            with database.db() as cur:
+                cur.execute("INSERT INTO users (name, pin_hash) VALUES (%s, %s)", ("rollback_user", "x"))
+                raise RuntimeError("boom")
+        with database.db() as cur:
+            cur.execute("SELECT 1 FROM users WHERE name = %s", ("rollback_user",))
+            self.assertIsNone(cur.fetchone())
+
 
 # ════════════════════════════════════════════════════════════════════════════
 # 2. SCORING — compute_points correctness
@@ -327,6 +339,85 @@ class TestRoutes(unittest.TestCase):
         self.client.put(url, json={"is_admin": False}, headers=self.headers)
         self.assertEqual(self.client.post(f"/api/games/{gid}/hands", json=hand, headers=mh).status_code, 403)
 
+    def _hand(self, g, maal0=10, status0="seen"):
+        return {"better_game": False, "entries": [
+            {"player_id": g["players"][0]["id"], "status": status0, "maal": maal0, "is_winner": True},
+            {"player_id": g["players"][1]["id"], "status": "seen", "maal": 5, "is_winner": False},
+            {"player_id": g["players"][2]["id"], "status": "seen", "maal": 0, "is_winner": False},
+        ]}
+
+    def test_edit_hand_replaces_atomically(self):
+        g = self._create_game()
+        h1 = self.client.post(f"/api/games/{g['id']}/hands", json=self._hand(g), headers=self.headers).get_json()
+        h2 = self.client.post(f"/api/games/{g['id']}/hands", json=self._hand(g), headers=self.headers).get_json()
+        # Only the last hand can be edited
+        r = self.client.put(f"/api/hands/{h1['id']}", json=self._hand(g, maal0=20), headers=self.headers)
+        self.assertEqual(r.status_code, 400)
+        # Editing keeps the hand number and replaces the entries
+        r = self.client.put(f"/api/hands/{h2['id']}", json=self._hand(g, maal0=20), headers=self.headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["hand_number"], h2["hand_number"])
+        self.assertEqual(r.get_json()["entries"][0]["maal"], 20)
+        # An invalid edit leaves the original hand intact (no more lost hands)
+        bad = self._hand(g); bad["entries"][0]["is_winner"] = False
+        r = self.client.put(f"/api/hands/{h2['id']}", json=bad, headers=self.headers)
+        self.assertEqual(r.status_code, 400)
+        board = self.client.get(f"/api/games/{g['id']}/scoreboard", headers=self.headers).get_json()
+        self.assertEqual(len(board["hands"]), 2)
+        self.assertEqual(board["hands"][1]["entries"][0]["maal"], 20)
+
+    def test_edit_does_not_double_count_duplee_bonus(self):
+        r = self.client.post("/api/games", headers=self.headers, json={
+            "name": "Bonus", "players": ["A", "B", "C"], "duplee_bonus": 5})
+        g = r.get_json()
+        h = self.client.post(f"/api/games/{g['id']}/hands", json=self._hand(g, status0="duplee"),
+                             headers=self.headers).get_json()
+        self.assertEqual(h["entries"][0]["maal"], 10)  # stored as entered, bonus not baked in
+        # Re-submitting the stored values unchanged must give identical points
+        resubmit = {"better_game": False, "entries": [
+            {k: e[k] for k in ("player_id", "status", "maal", "is_winner", "is_punished")}
+            for e in h["entries"]]}
+        h2 = self.client.put(f"/api/hands/{h['id']}", json=resubmit, headers=self.headers).get_json()
+        self.assertEqual([e["points"] for e in h2["entries"]], [e["points"] for e in h["entries"]])
+
+    def test_hand_rejects_foreign_or_duplicate_players(self):
+        g, other = self._create_game(), self._create_game()
+        bad = self._hand(g); bad["entries"][2]["player_id"] = other["players"][0]["id"]
+        self.assertEqual(self.client.post(f"/api/games/{g['id']}/hands", json=bad, headers=self.headers).status_code, 400)
+        dup = self._hand(g); dup["entries"][2]["player_id"] = g["players"][1]["id"]
+        self.assertEqual(self.client.post(f"/api/games/{g['id']}/hands", json=dup, headers=self.headers).status_code, 400)
+
+    def test_login_is_rate_limited_after_failures(self):
+        self.client.post("/api/auth/register", json={"name": "bruteme", "pin": "4321"})
+        for _ in range(10):
+            r = self.client.post("/api/auth/login", json={"name": "bruteme", "pin": "0000"})
+            self.assertEqual(r.status_code, 400)
+        # Even the correct PIN is refused while locked
+        r = self.client.post("/api/auth/login", json={"name": "bruteme", "pin": "4321"})
+        self.assertEqual(r.status_code, 429)
+
+    def test_admin_successes_do_not_trigger_rate_limit(self):
+        h = {"Authorization": "Bearer adminpass"}
+        for _ in range(15):
+            self.assertEqual(self.client.get("/api/admin/overview", headers=h).status_code, 200)
+
+    def test_index_served_but_not_backend_files(self):
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"Marriage", r.data)
+        r.close()
+        for path in ("/backend/app.py", "/backend/marriage_calculator.db", "/.git/config", "/index.html/../backend/app.py"):
+            self.assertEqual(self.client.get(path).status_code, 404, path)
+
+    def test_app_refuses_to_start_without_secret_key(self):
+        from app import create_app
+        saved = os.environ.pop("SECRET_KEY")
+        try:
+            with self.assertRaises(RuntimeError):
+                create_app()
+        finally:
+            os.environ["SECRET_KEY"] = saved
+
     def test_ended_game_rejects_new_hands(self):
         g = self._create_game()
         # End the game
@@ -426,7 +517,7 @@ class TestFrontend(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        path = os.path.join(os.path.dirname(__file__), "../frontend/index.html")
+        path = os.path.join(os.path.dirname(__file__), "../index.html")
         with open(path, encoding="utf-8") as f:
             cls.html = f.read()
         # Extract JS
@@ -436,12 +527,23 @@ class TestFrontend(unittest.TestCase):
 
     def test_js_syntax(self):
         """Regression: missing function headers cause SyntaxError that silently kills all JS."""
-        import subprocess, tempfile
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".js", delete=False) as f:
-            f.write(self.js); fname = f.name
-        r = subprocess.run(["node", "--check", fname], capture_output=True, text=True)
-        os.unlink(fname)
-        self.assertEqual(r.returncode, 0, f"JS syntax error:\n{r.stderr}")
+        import shutil, subprocess, tempfile
+        if shutil.which("node"):
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".js", delete=False, encoding="utf-8") as f:
+                f.write(self.js); fname = f.name
+            r = subprocess.run(["node", "--check", fname], capture_output=True, text=True)
+            os.unlink(fname)
+            self.assertEqual(r.returncode, 0, f"JS syntax error:\n{r.stderr}")
+            return
+        # Fallback: V8 via `pip install mini-racer` — parse only, nothing is executed
+        try:
+            from py_mini_racer import MiniRacer
+        except ImportError:
+            self.skipTest("Neither node nor mini-racer is installed")
+        try:
+            MiniRacer().eval("new Function(" + json.dumps(self.js) + "); 0")
+        except Exception as exc:
+            self.fail(f"JS syntax error:\n{exc}")
 
     def test_required_dom_ids_present(self):
         """Regression: refactors have dropped required element IDs."""

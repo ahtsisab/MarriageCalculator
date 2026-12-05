@@ -8,12 +8,13 @@ import hmac, hashlib, base64, json, time, os, threading
 from flask import Blueprint, request, jsonify, g
 from game_model import (create_game, list_games, get_game, get_scoreboard,
                          add_player, set_player_active, delete_game, end_game, resume_game,
-                         get_or_create_join_code, join_game_by_code,
+                         get_or_create_join_code, join_game_by_code, leave_game,
                          get_game_members, user_can_access, user_can_edit, set_member_admin,
-                         rename_player, delete_player, update_game_settings)
-from hand_model import finalize_hand, get_hand
+                         rename_player, delete_player, update_game_settings,
+                         get_player_game_id, player_suggestions)
+from hand_model import finalize_hand, replace_hand, get_hand, is_last_hand, delete_hand
 from user_model import register, login, change_pin
-from database import get_connection
+from database import db
 
 api = Blueprint("api", __name__, url_prefix="/api")
 
@@ -23,7 +24,56 @@ TOKEN_TTL = 60 * 60 * 24 * 30  # 30 days
 # ── Token helpers ──────────────────────────────────────────────────────────────
 
 def _secret() -> bytes:
-    return os.environ.get("SECRET_KEY", "dev-secret-change-in-production").encode()
+    # app.create_app() refuses to start without SECRET_KEY outside debug mode,
+    # so this fallback is only ever used for local development.
+    return (os.environ.get("SECRET_KEY") or "dev-secret-change-in-production").encode()
+
+
+# ── Rate limiting ──────────────────────────────────────────────────────────────
+
+class _FailureLimiter:
+    """
+    In-process sliding-window counter of *failed* attempts per key.
+    Successful requests are never counted. Note: with several worker
+    processes each keeps its own counts, so the effective limit is higher.
+    """
+    def __init__(self, max_failures: int, window_secs: int):
+        self.max, self.window = max_failures, window_secs
+        self._hits: dict = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, key, now):
+        return [t for t in self._hits.get(key, []) if now - t < self.window]
+
+    def blocked(self, key) -> bool:
+        now = time.time()
+        with self._lock:
+            recent = self._recent(key, now)
+            if recent: self._hits[key] = recent
+            else:      self._hits.pop(key, None)
+            return len(recent) >= self.max
+
+    def fail(self, key) -> None:
+        now = time.time()
+        with self._lock:
+            self._hits[key] = self._recent(key, now) + [now]
+
+    def reset(self, key) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
+
+
+def _client_ip() -> str:
+    # Behind Railway's proxy remote_addr is the proxy; the proxy appends the
+    # real client address as the last X-Forwarded-For entry.
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[-1].strip() if fwd else (request.remote_addr or "unknown")
+
+
+# A 4-digit PIN has only 10,000 values, so failed logins must be throttled.
+_login_by_name = _FailureLimiter(max_failures=10, window_secs=15 * 60)
+_login_by_ip   = _FailureLimiter(max_failures=30, window_secs=15 * 60)
+_admin_by_ip   = _FailureLimiter(max_failures=10, window_secs=5 * 60)
 
 
 def _is_admin(user_name: str) -> bool:
@@ -88,19 +138,29 @@ def _require_editor(game):
         return _err("Only the owner or a game admin can do this.", 403)
 
 
+def _load_game(game_id: int) -> dict | None:
+    """Fetch a game along with the current user's membership (one query)."""
+    return get_game(game_id, viewer_id=_uid())
+
+
+def _public(game: dict) -> dict:
+    """Game dict for a response: adds the viewer's rights, drops internal keys."""
+    uid = _uid()
+    game["is_owner"] = game.get("user_id") == uid
+    game["can_edit"] = user_can_edit(game, uid)
+    game.pop("_membership", None)
+    return game
+
+
 def _get_player_game(player_id: int):
     """
     Look up the game a player belongs to.
-    Returns (player_row, game) or raises an error response tuple.
+    Returns (game, None) or (None, error_response).
     """
-    conn = get_connection()
-    cur  = conn.cursor()
-    cur.execute("SELECT game_id FROM players WHERE id = %s", (player_id,))
-    row = cur.fetchone()
-    cur.close(); conn.close()
-    if not row:
+    game_id = get_player_game_id(player_id)
+    if game_id is None:
         return None, _err("Player not found.", 404)
-    game = get_game(row["game_id"])
+    game = _load_game(game_id)
     if not game:
         return None, _err("Game not found.", 404)
     return game, None
@@ -122,10 +182,17 @@ def route_register():
 @api.post("/auth/login")
 def route_login():
     data = request.get_json(force=True)
+    name_key = (data.get("name") or "").strip().lower()
+    ip = _client_ip()
+    if _login_by_name.blocked(name_key) or _login_by_ip.blocked(ip):
+        return _err("Too many failed attempts. Try again in 15 minutes.", 429)
     try:
         user = login(data.get("name", ""), data.get("pin", ""))
     except ValueError as e:
+        _login_by_name.fail(name_key)
+        _login_by_ip.fail(ip)
         return _err(str(e))
+    _login_by_name.reset(name_key)
     token = _make_token(user["id"], user["name"])
     return jsonify({"id": user["id"], "name": user["name"], "token": token, "is_admin": _is_admin(user["name"])})
 
@@ -198,18 +265,16 @@ def route_create_game():
 @api.get("/games/<int:game_id>")
 def route_get_game(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _check_access(game)): return e
-    game["is_owner"] = (game.get("user_id") == _uid())
-    game["can_edit"] = user_can_edit(game, _uid())
-    return jsonify(game)
+    return jsonify(_public(game))
 
 
 @api.delete("/games/<int:game_id>")
 def route_delete_game(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if game.get("user_id") != _uid():
         return _err("Only the owner can delete this game.", 403)
@@ -220,7 +285,7 @@ def route_delete_game(game_id):
 @api.get("/games/<int:game_id>/scoreboard")
 def route_scoreboard(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _check_access(game)): return e
     board = get_scoreboard(game_id)
@@ -234,7 +299,7 @@ def route_scoreboard(game_id):
 @api.post("/games/<int:game_id>/share")
 def route_share_game(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _check_access(game)): return e
     return jsonify({
@@ -247,18 +312,11 @@ def route_share_game(game_id):
 def route_leave_game(game_id):
     if (e := _require_auth()): return e
     uid = _uid()
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if game.get("user_id") == uid:
         return _err("You are the owner — delete the game instead.", 400)
-    conn = get_connection()
-    cur  = conn.cursor()
-    cur.execute(
-        "DELETE FROM game_members WHERE game_id = %s AND user_id = %s",
-        (game_id, uid),
-    )
-    conn.commit()
-    cur.close(); conn.close()
+    leave_game(game_id, uid)
     return jsonify({"left": game_id})
 
 
@@ -273,15 +331,13 @@ def route_join_game():
         game = join_game_by_code(code, _uid())
     except ValueError as exc:
         return _err(str(exc))
-    game["is_owner"] = False
-    game["can_edit"] = user_can_edit(game, _uid())
-    return jsonify(game)
+    return jsonify(_public(game))
 
 
 @api.put("/games/<int:game_id>/members/<int:user_id>/admin")
 def route_set_member_admin(game_id, user_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _require_owner(game)): return e
     data = request.get_json(force=True)
@@ -297,7 +353,7 @@ def route_set_member_admin(game_id, user_id):
 @api.get("/games/<int:game_id>/members")
 def route_game_members(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _check_access(game)): return e
     return jsonify(get_game_members(game_id))
@@ -306,20 +362,7 @@ def route_game_members(game_id):
 @api.get("/players/suggestions")
 def route_player_suggestions():
     if (e := _require_auth()): return e
-    conn = get_connection()
-    cur  = conn.cursor()
-    cur.execute("""
-        SELECT p.name
-        FROM players p
-        JOIN games g ON g.id = p.game_id
-        WHERE g.user_id = %s
-        GROUP BY p.name
-        ORDER BY COUNT(*) DESC, p.name
-        LIMIT 10
-    """, (_uid(),))
-    names = [r["name"] for r in cur.fetchall()]
-    cur.close(); conn.close()
-    return jsonify(names)
+    return jsonify(player_suggestions(_uid()))
 
 
 # ── Players ────────────────────────────────────────────────────────────────────
@@ -327,7 +370,7 @@ def route_player_suggestions():
 @api.post("/games/<int:game_id>/players")
 def route_add_player(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _require_editor(game)): return e
     data = request.get_json(force=True)
@@ -387,7 +430,7 @@ def route_delete_player(player_id):
 @api.patch("/games/<int:game_id>/settings")
 def route_update_game_settings(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _require_owner(game)): return e
     data         = request.get_json(force=True)
@@ -398,13 +441,13 @@ def route_update_game_settings(game_id):
     if stake <= 0: return _err("Stake per point must be greater than 0.")
     if duplee_bonus < 0: return _err("Duplee bonus must be non-negative.")
     update_game_settings(game_id, currency=currency, stake_per_point=stake, allow_better_game=allow_better, duplee_bonus=duplee_bonus)
-    return jsonify({ **game, "currency": currency, "stake_per_point": stake, "allow_better_game": allow_better, "duplee_bonus": duplee_bonus })
+    return jsonify({ **_public(game), "currency": currency, "stake_per_point": stake, "allow_better_game": allow_better, "duplee_bonus": duplee_bonus })
 
 
 @api.post("/games/<int:game_id>/resume")
 def route_resume_game(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _require_editor(game)): return e
     if game.get("is_active", True):
@@ -416,7 +459,7 @@ def route_resume_game(game_id):
 @api.post("/games/<int:game_id>/end")
 def route_end_game(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _require_editor(game)): return e
     if not game.get("is_active", True):
@@ -430,37 +473,81 @@ def route_end_game(game_id):
 @api.post("/games/<int:game_id>/hands")
 def route_finalize_hand(game_id):
     if (e := _require_auth()): return e
-    game = get_game(game_id)
+    game = _load_game(game_id)
     if not game: return _err("Game not found.", 404)
     if (e := _require_editor(game)): return e
     if not game.get("is_active", True):
         return _err("This game has ended. No more hands can be added.", 400)
 
-    data        = request.get_json(force=True)
-    raw_entries = data.get("entries", [])
-    better_game = bool(data.get("better_game", False))
-
-    if not isinstance(raw_entries, list):
-        return _err("entries must be a list.")
-
-    required = {"player_id", "status", "maal", "is_winner"}
-    for i, e in enumerate(raw_entries):
-        if missing := required - set(e.keys()):
-            return _err(f"Entry {i} is missing fields: {missing}")
-        if e["status"] not in ("seen", "unseen", "duplee"):
-            return _err(f"Entry {i} has invalid status '{e['status']}'.")
-        if not isinstance(e["maal"], int) or e["maal"] < 0:
-            return _err(f"Entry {i}: maal must be a non-negative integer.")
+    data = request.get_json(force=True)
+    raw_entries, err = _validate_entries(data.get("entries", []), game)
+    if err: return err
 
     try:
-        hand = finalize_hand(game_id, raw_entries, better_game=better_game,
-                            penalty_seen=game.get("penalty_seen", 3),
-                            penalty_unseen=game.get("penalty_unseen", 10),
-                            duplee_bonus=game.get("duplee_bonus", 0),
-                            penalty_punish=game.get("penalty_punish", 15))
+        hand = finalize_hand(game_id, raw_entries, better_game=bool(data.get("better_game", False)),
+                             **_scoring_settings(game))
     except ValueError as exc:
         return _err(str(exc))
     return jsonify(hand), 201
+
+
+def _scoring_settings(game: dict) -> dict:
+    return {
+        "penalty_seen":   game.get("penalty_seen", 3),
+        "penalty_unseen": game.get("penalty_unseen", 10),
+        "duplee_bonus":   game.get("duplee_bonus", 0),
+        "penalty_punish": game.get("penalty_punish", 15),
+    }
+
+
+def _validate_entries(raw_entries, game: dict):
+    """Check hand entries' shape and that each is a distinct player of this game.
+    Returns (entries, None) or (None, error_response)."""
+    if not isinstance(raw_entries, list):
+        return None, _err("entries must be a list.")
+    game_player_ids = {p["id"] for p in game["players"]}
+    seen_ids = set()
+    required = {"player_id", "status", "maal", "is_winner"}
+    for i, e in enumerate(raw_entries):
+        if not isinstance(e, dict):
+            return None, _err(f"Entry {i} must be an object.")
+        if missing := required - set(e.keys()):
+            return None, _err(f"Entry {i} is missing fields: {missing}")
+        if e["status"] not in ("seen", "unseen", "duplee"):
+            return None, _err(f"Entry {i} has invalid status '{e['status']}'.")
+        if not isinstance(e["maal"], int) or isinstance(e["maal"], bool) or e["maal"] < 0:
+            return None, _err(f"Entry {i}: maal must be a non-negative integer.")
+        if e["player_id"] not in game_player_ids:
+            return None, _err(f"Entry {i}: player is not in this game.")
+        if e["player_id"] in seen_ids:
+            return None, _err(f"Entry {i}: player appears more than once.")
+        seen_ids.add(e["player_id"])
+    return raw_entries, None
+
+
+@api.put("/hands/<int:hand_id>")
+def route_replace_hand(hand_id):
+    """Edit the last hand atomically (replaces the old DELETE-then-POST flow)."""
+    if (e := _require_auth()): return e
+    hand = get_hand(hand_id)
+    if not hand: return _err("Hand not found.", 404)
+    game = _load_game(hand["game_id"])
+    if not game: return _err("Game not found.", 404)
+    if (e := _require_editor(game)): return e
+    if not game.get("is_active", True):
+        return _err("This game has ended. Hands can no longer be edited.", 400)
+    if not is_last_hand(game["id"], hand_id):
+        return _err("Only the last hand can be edited.", 400)
+
+    data = request.get_json(force=True)
+    raw_entries, err = _validate_entries(data.get("entries", []), game)
+    if err: return err
+    try:
+        updated = replace_hand(hand_id, raw_entries, better_game=bool(data.get("better_game", False)),
+                               **_scoring_settings(game))
+    except ValueError as exc:
+        return _err(str(exc))
+    return jsonify(updated)
 
 
 @api.get("/hands/<int:hand_id>")
@@ -468,6 +555,9 @@ def route_get_hand(hand_id):
     if (e := _require_auth()): return e
     hand = get_hand(hand_id)
     if not hand: return _err("Hand not found.", 404)
+    game = _load_game(hand["game_id"])
+    if not game: return _err("Game not found.", 404)
+    if (e := _check_access(game)): return e
     return jsonify(hand)
 
 
@@ -476,48 +566,20 @@ def route_delete_hand(hand_id):
     if (e := _require_auth()): return e
     hand = get_hand(hand_id)
     if not hand: return _err("Hand not found.", 404)
-    game = get_game(hand["game_id"])
+    game = _load_game(hand["game_id"])
     if not game: return _err("Game not found.", 404)
     if (e := _require_editor(game)): return e
-    # Only allow deleting the last hand
-    conn = get_connection()
-    cur  = conn.cursor()
-    cur.execute(
-        "SELECT id FROM hands WHERE game_id = %s ORDER BY hand_number DESC LIMIT 1",
-        (hand["game_id"],),
-    )
-    last = cur.fetchone()
-    if not last or last["id"] != hand_id:
-        cur.close(); conn.close()
+    if not is_last_hand(game["id"], hand_id):
         return _err("Only the last hand can be deleted.", 400)
-    cur.execute("DELETE FROM hands WHERE id = %s", (hand_id,))
-    conn.commit()
-    cur.close(); conn.close()
+    delete_hand(hand_id)
     return jsonify({"deleted": hand_id})
 
 
 # ── Admin ──────────────────────────────────────────────────────────────────────
 
-# Simple in-process rate limiter for admin endpoints
-_admin_attempts: dict = {}  # ip -> [timestamp, ...]
-_admin_lock = threading.Lock()
-_ADMIN_MAX_ATTEMPTS = 10   # per window
-_ADMIN_WINDOW_SECS  = 300  # 5 minutes
-
-
-def _admin_rate_limited() -> bool:
-    """Return True if this IP has exceeded the admin attempt limit."""
-    ip = request.remote_addr or "unknown"
-    now = time.time()
-    with _admin_lock:
-        attempts = [t for t in _admin_attempts.get(ip, []) if now - t < _ADMIN_WINDOW_SECS]
-        attempts.append(now)
-        _admin_attempts[ip] = attempts
-        return len(attempts) > _ADMIN_MAX_ATTEMPTS
-
-
 def _require_admin():
-    if _admin_rate_limited():
+    ip = _client_ip()
+    if _admin_by_ip.blocked(ip):
         return _err("Too many attempts. Try again later.", 429)
     admin_pw = os.environ.get("ADMIN_PASSWORD", "")
     if not admin_pw:
@@ -526,6 +588,7 @@ def _require_admin():
     provided = request.headers.get("Authorization", "")
     expected = f"Bearer {admin_pw}"
     if not hmac.compare_digest(provided, expected):
+        _admin_by_ip.fail(ip)  # only wrong passwords count toward the limit
         return _err("Unauthorized.", 401)
 
 
@@ -553,10 +616,8 @@ def route_admin_scoreboard(game_id):
 def route_admin_overview():
     if (e := _require_admin()): return e
 
-    conn = get_connection()
-    cur  = conn.cursor()
-
-    cur.execute("""
+    with db() as cur:
+        cur.execute("""
         SELECT u.id, u.name, u.created_at,
                COUNT(DISTINCT g.id) AS game_count,
                COUNT(DISTINCT h.id) AS hand_count
@@ -566,9 +627,9 @@ def route_admin_overview():
         GROUP BY u.id
         ORDER BY u.created_at DESC
     """)
-    users = [dict(r) for r in cur.fetchall()]
+        users = [dict(r) for r in cur.fetchall()]
 
-    cur.execute("""
+        cur.execute("""
         SELECT g.id, g.name, g.created_at, g.join_code, g.user_id,
                COUNT(DISTINCT h.id)        AS hand_count,
                COUNT(DISTINCT gm.user_id)  AS member_count
@@ -578,10 +639,7 @@ def route_admin_overview():
         GROUP BY g.id
         ORDER BY g.created_at DESC
     """)
-    games = [dict(r) for r in cur.fetchall()]
-
-    cur.close()
-    conn.close()
+        games = [dict(r) for r in cur.fetchall()]
 
     # Nest games under their owner
     games_by_user = {}

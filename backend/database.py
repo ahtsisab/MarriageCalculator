@@ -8,6 +8,8 @@ Auto-detection logic:
 
 import os
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 DB_HOST     = os.environ.get("DB_HOST", "localhost")
@@ -91,6 +93,8 @@ class _SQLiteCursor:
 # ── Public helpers ────────────────────────────────────────────────────────────
 
 def get_connection():
+    """A raw, unpooled connection. Only used for schema setup and migrations;
+    application code should use `db()` instead."""
     if DB_BACKEND == "postgres":
         import psycopg2
         from psycopg2.extras import RealDictCursor
@@ -102,7 +106,72 @@ def get_connection():
     return _SQLiteConn(SQLITE_PATH)
 
 
-def insert_returning(cur, conn, sql_pg: str, sql_sqlite: str, params: tuple) -> dict:
+_pg_pool = None
+_pg_pool_lock = threading.Lock()
+
+
+def _get_pg_pool():
+    """Lazily create a thread-safe Postgres connection pool (reused across requests)."""
+    global _pg_pool
+    if _pg_pool is None:
+        with _pg_pool_lock:
+            if _pg_pool is None:
+                from psycopg2.pool import ThreadedConnectionPool
+                from psycopg2.extras import RealDictCursor
+                _pg_pool = ThreadedConnectionPool(
+                    1, int(os.environ.get("DB_POOL_MAX", "10")),
+                    host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
+                    user=DB_USER, password=DB_PASSWORD,
+                    cursor_factory=RealDictCursor,
+                )
+    return _pg_pool
+
+
+@contextmanager
+def db():
+    """
+    Yield a cursor inside one transaction:
+      with db() as cur:
+          cur.execute(...)
+    Commits when the block finishes, rolls back if it raises, and always
+    releases the connection (back to the pool on Postgres).
+    """
+    if DB_BACKEND == "postgres":
+        import psycopg2
+        pool = _get_pg_pool()
+        conn = pool.getconn()
+    else:
+        conn = _SQLiteConn(SQLITE_PATH)
+    cur = conn.cursor()
+    broken = False
+    try:
+        yield cur
+        conn.commit()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            broken = True
+        if DB_BACKEND == "postgres" and isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+            broken = True  # e.g. the server dropped the connection; don't reuse it
+        raise
+    finally:
+        try:
+            cur.close()
+        except Exception:
+            pass
+        if DB_BACKEND == "postgres":
+            pool.putconn(conn, close=broken or bool(conn.closed))
+        else:
+            conn.close()
+
+
+def bool_val(v: bool) -> bool | int:
+    """The boolean representation the active backend expects (SQLite has no BOOLEAN)."""
+    return bool(v) if DB_BACKEND == "postgres" else (1 if v else 0)
+
+
+def insert_returning(cur, sql_pg: str, sql_sqlite: str, params: tuple) -> dict:
     if DB_BACKEND == "postgres":
         cur.execute(sql_pg, params)
         return dict(cur.fetchone())

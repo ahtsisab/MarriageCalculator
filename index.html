@@ -61,9 +61,6 @@ body {
   -webkit-tap-highlight-color: transparent;
   transition: background .2s, color .2s;
 }
-[data-theme="light"] body {
-  /* light theme bg set in card-themed block below */
-}
 
 #app { max-width: 900px; margin: 0 auto; padding: 16px 16px 80px; }
 
@@ -564,9 +561,6 @@ body {
   background-attachment: fixed, fixed, fixed;
 }
 
-/* remove old single watermark pseudo-element */
-body::before { display: none; }
-[data-theme="light"] body::before { display: none; }
 
 /* ── Section suit divider ── */
 .suit-divider {
@@ -1152,7 +1146,13 @@ body::before { display: none; }
 
 <script>
 // ── Config ────────────────────────────────────────────────────────────────────
-const API = 'https://marriagecalculator-production.up.railway.app/api';
+// Talk to a local backend when the page itself is served locally, so development
+// never touches production data. (Deliberately no URL-parameter override: a
+// crafted link could otherwise send users' PINs to another server.)
+const PROD_API = 'https://marriagecalculator-production.up.railway.app/api';
+const API = ['localhost', '127.0.0.1'].includes(location.hostname)
+  ? 'http://localhost:5000/api'
+  : PROD_API;
 const STORAGE_TOKEN = 'mc-token';
 const STORAGE_THEME = 'mc-theme';
 const STORAGE_ADMIN = 'mc-admin-pw';
@@ -1250,8 +1250,12 @@ function fmtDate(iso) {
   return new Date(iso).toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' });
 }
 function ptsClass(n) { return n > 0 ? 'pts-pos' : n < 0 ? 'pts-neg' : 'pts-zero'; }
+// Escapes text for HTML content and attributes. NOTE: this is NOT safe for
+// values placed inside a JS string in an inline event handler attribute — the
+// browser decodes entities before running the handler. Pass ids, never names.
 function esc(s) {
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+                  .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
@@ -1380,12 +1384,13 @@ async function loadGameList() {
       list.innerHTML = '<div class="empty-state"><span class="big-suit">♠</span>No games yet. Start one or join a friend\'s!</div>';
       return;
     }
+    _gameNames = Object.fromEntries(games.map(g => [g.id, g.name]));
     list.innerHTML = games.map(g => {
       const sharedBadge = g.is_owner ? '' : `<span class="shared-badge">joined</span>`;
       const endedBadge  = !g.is_active ? `<span style="font-family:'DM Mono',monospace;font-size:9px;text-transform:uppercase;letter-spacing:1px;color:var(--red-lt);border:1px solid rgba(192,57,43,.3);border-radius:4px;padding:2px 6px">ended</span>` : '';
       const actionBtn   = g.is_owner
-        ? `<button class="game-item-delete" title="Delete" onclick="event.stopPropagation(); promptDelete(${g.id}, '${esc(g.name)}')">🗑</button>`
-        : `<button class="game-item-delete" title="Leave game" onclick="event.stopPropagation(); promptLeave(${g.id}, '${esc(g.name)}')" style="font-size:12px">✕ Leave</button>`;
+        ? `<button class="game-item-delete" title="Delete" onclick="event.stopPropagation(); promptDelete(${g.id})">🗑</button>`
+        : `<button class="game-item-delete" title="Leave game" onclick="event.stopPropagation(); promptLeave(${g.id})" style="font-size:12px">✕ Leave</button>`;
       return `
         <div class="game-item ${g.is_owner ? '' : 'joined-item'}" onclick="openGame(${g.id})">
           <div>
@@ -1406,13 +1411,15 @@ async function loadGameList() {
 }
 
 // ── Delete ────────────────────────────────────────────────────────────────────
-function promptDelete(id, name) {
+let _gameNames = {};  // game id → name, filled by loadGameList (handlers get ids only)
+
+function promptDelete(id) {
   _pendingDeleteId = id;
-  document.getElementById('dialog-msg').textContent = `"${name}" and all its hands will be permanently deleted. This cannot be undone.`;
+  document.getElementById('dialog-msg').textContent = `"${_gameNames[id] ?? 'This game'}" and all its hands will be permanently deleted. This cannot be undone.`;
   document.getElementById('dialog-overlay').classList.add('visible');
 }
-function promptLeave(id, name) {
-  if (!confirm(`Leave "${name}"? You'll need a join code to rejoin.`)) return;
+function promptLeave(id) {
+  if (!confirm(`Leave "${_gameNames[id] ?? 'this game'}"? You'll need a join code to rejoin.`)) return;
   doLeaveGame(id);
 }
 async function doLeaveGame(id) {
@@ -1509,14 +1516,6 @@ function setPlayerCount(n) {
   } else if (n < prev) {
     const rows = container.querySelectorAll('.player-input-row');
     for (let i = n; i < rows.length; i++) rows[i].remove();
-  } else if (prev === 0) {
-    container.innerHTML = Array.from({length: n}, (_, i) => `
-      <div class="player-input-row">
-        <span class="suit-badge">${SUITS[i]}</span>
-        <input type="text" placeholder="Player ${i+1} name" id="pname-${i}" autocomplete="off"
-          oninput="refreshSuggestionPills();_checkCreateGameReady()">
-      </div>`).join('');
-    document.getElementById('pname-0')?.focus();
   }
   refreshSuggestionPills();
   _checkCreateGameReady();
@@ -1549,16 +1548,18 @@ function refreshSuggestionPills() {
       !!(document.getElementById(`pname-${i}`)?.value || '').trim()
     ).every(Boolean);
 
-  pillList.innerHTML = _playerSuggestions.map(name => {
+  pillList.innerHTML = _playerSuggestions.map((name, idx) => {
     const isUsed = used.has(name.toLowerCase()) || allFilled;
     return `<button class="suggestion-pill ${isUsed ? 'used' : ''}"
-      onclick="pickSuggestionPill('${esc(name)}')">${esc(name)}</button>`;
+      onclick="pickSuggestionPill(${idx})">${esc(name)}</button>`;
   }).join('');
 
   container.style.display = 'block';
 }
 
-function pickSuggestionPill(name) {
+function pickSuggestionPill(idx) {
+  const name = _playerSuggestions[idx];
+  if (name == null) return;
   if (!selectedPlayerCount) {
     showError('new-game-error', 'Please select the number of players first.');
     return;
@@ -1633,35 +1634,60 @@ async function openGame(gameId) {
       if (chevron) chevron.style.transform = '';
     }
     _lastOpenedGameId = game.id;
-    const isOwner = !!game.is_owner;
-    const isEditor = !!game.can_edit;
 
     document.getElementById('game-title-text').textContent     = game.name;
     document.getElementById('hand-game-breadcrumb').textContent = game.name;
     _renderGameBreadcrumb(game.name);
     document.getElementById('new-player-name').value = '';
 
-    const canEdit = isEditor && game.is_active;
-
-    // Show/hide owner-only controls
-    document.getElementById('add-hand-btn').style.display         = canEdit ? '' : 'none';
-    document.getElementById('end-game-btn').style.display         = canEdit ? '' : 'none';
-    document.getElementById('add-player-section').style.display   = canEdit ? 'block' : 'none';
-    document.getElementById('game-settings-btn').style.display    = (isOwner && game.is_active) ? '' : 'none';
-    document.getElementById('share-btn').style.display            = game.is_active ? '' : 'none';
-    document.getElementById('resume-game-header-btn').style.display = 'none'; // set by _applyEndedGameUI if needed
-
-    renderPlayerRoster(game.players, canEdit, board);
     renderScoreboard(game.players, board);
-    // Show/hide settlement panel
-    document.getElementById('settlement-panel').style.display = 'none';
-    const titleEl = document.getElementById('game-title-text');
-    titleEl.querySelectorAll('.ended-badge').forEach(b => b.remove());
-    if (!game.is_active) _applyEndedGameUI();
+    _applyGameStateUI();
     showScreen('screen-game');
     _startAutoRefresh();
   } catch(e) { alert('Could not load game: ' + e.message); }
   finally { loading(false); }
+}
+
+// ── Permissions ───────────────────────────────────────────────────────────────
+// Single source of truth for which game controls are visible. Call it after
+// anything that changes the game's state, ownership or the viewer's rights.
+const MIN_PLAYERS = 2, MAX_PLAYERS = 6;
+
+function _canEditGame() {
+  return !_adminMode && !!currentGame?.can_edit && !!currentGame?.is_active;
+}
+
+function applyGamePermissions() {
+  const g = currentGame;
+  if (!g) return;
+  const active = !!g.is_active;
+  const editor = !_adminMode && !!g.can_edit;
+  const owner  = !_adminMode && !!g.is_owner;
+  const show = (id, on, display = '') => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = on ? display : 'none';
+  };
+  show('add-hand-btn',           editor && active);
+  show('end-game-btn',           editor && active);
+  show('resume-game-header-btn', editor && !active);
+  show('add-player-section',     editor && active, 'block');
+  show('game-settings-btn',      owner && active);   // settings stay creator-only
+  show('share-btn',              !_adminMode && active);
+  renderPlayerRoster(g.players, editor && active, g._lastBoard);
+}
+
+// Permissions plus the ended-game extras (title badge, settlement panel)
+function _applyGameStateUI() {
+  applyGamePermissions();
+  const titleEl = document.getElementById('game-title-text');
+  titleEl.querySelectorAll('.ended-badge').forEach(b => b.remove());
+  if (currentGame?.is_active) {
+    document.getElementById('settlement-panel').style.display = 'none';
+  } else {
+    titleEl.insertAdjacentHTML('beforeend',
+      ' <span class="ended-badge" style="font-family:\'DM Mono\',monospace;font-size:9px;text-transform:uppercase;letter-spacing:1px;color:var(--red-lt);border:1px solid rgba(192,57,43,.4);border-radius:4px;padding:2px 6px;vertical-align:middle">Ended</span>');
+    renderSettlementPanel();
+  }
 }
 
 // ── Players ───────────────────────────────────────────────────────────────────
@@ -1675,20 +1701,20 @@ function renderPlayerRoster(players, canEdit, board) {
   document.getElementById('player-roster').innerHTML = players.map(p => {
     const canDelete    = canEdit && !playedIds.has(p.id);
     // Hide the deactivate switch if this player is active and we're at the minimum
-    const canDeactivate = p.is_active ? activeCount > 2 : activeCount < 6;
+    const canDeactivate = p.is_active ? activeCount > MIN_PLAYERS : activeCount < MAX_PLAYERS;
 
     return `
     <div class="player-chip ${p.is_active ? '' : 'inactive'}">
       <span class="chip-name">${esc(p.name)}</span>
       ${canEdit ? `
-        <button class="chip-action" onclick="startRenamePlayer(${p.id}, '${esc(p.name)}')" title="Rename">✏️</button>
+        <button class="chip-action" onclick="startRenamePlayer(${p.id})" title="Rename">✏️</button>
         ${canDeactivate ? `
           <div class="chip-toggle-wrap">
             <button class="chip-switch ${p.is_active ? 'on' : ''}"
               onclick="togglePlayerActive(${p.id}, ${p.is_active})"
               title="${p.is_active ? 'Deactivate' : 'Activate'}"></button>
           </div>` : ''}
-        ${canDelete ? `<button class="chip-action chip-delete" onclick="doDeletePlayer(${p.id}, '${esc(p.name)}')" title="Delete">✕</button>` : ''}
+        ${canDelete ? `<button class="chip-action chip-delete" onclick="doDeletePlayer(${p.id})" title="Delete">✕</button>` : ''}
       ` : ''}
     </div>`;
   }).join('');
@@ -1697,8 +1723,7 @@ function renderPlayerRoster(players, canEdit, board) {
 async function _refreshGameView() {
   const board = await apiFetch(`/games/${currentGame.id}/scoreboard`);
   currentGame._lastBoard = board;
-  const canEdit = !!currentGame.can_edit && !!currentGame.is_active;
-  renderPlayerRoster(currentGame.players, canEdit, board);
+  renderPlayerRoster(currentGame.players, _canEditGame(), board);
   renderScoreboard(currentGame.players, board);
   return board;
 }
@@ -1711,26 +1736,31 @@ async function togglePlayerActive(pid, currently) {
 
   // Enforce min-2-active rule client-side before optimistic flip
   const activeCount = currentGame.players.filter(p => p.is_active).length;
-  if (currently && activeCount <= 2) { showError('add-player-error', 'At least 2 players must be active.'); return; }
-  if (!currently && activeCount >= 6) { showError('add-player-error', 'Maximum 6 active players.'); return; }
+  if (currently && activeCount <= MIN_PLAYERS) { showError('add-player-error', `At least ${MIN_PLAYERS} players must be active.`); return; }
+  if (!currently && activeCount >= MAX_PLAYERS) { showError('add-player-error', `Maximum ${MAX_PLAYERS} active players.`); return; }
 
   p.is_active = newActive;
-  renderPlayerRoster(currentGame.players, !!currentGame.can_edit && !!currentGame.is_active, currentGame._lastBoard);
+  renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
 
   // Background sync
   try {
     const updated = await apiFetch(`/players/${pid}`, { method:'PATCH', body: JSON.stringify({ is_active: newActive }) });
     p.is_active = updated.is_active; // confirm from server
-    renderPlayerRoster(currentGame.players, !!currentGame.can_edit && !!currentGame.is_active, currentGame._lastBoard);
+    renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
   } catch(e) {
     // Roll back
     p.is_active = currently;
-    renderPlayerRoster(currentGame.players, !!currentGame.can_edit && !!currentGame.is_active, currentGame._lastBoard);
+    renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
     _showSyncError(e.message);
   }
 }
 
-function startRenamePlayer(pid, currentName) {
+function _playerName(pid) {
+  return currentGame?.players.find(p => p.id === pid)?.name ?? '';
+}
+
+function startRenamePlayer(pid) {
+  const currentName = _playerName(pid);
   const newName = prompt(`Rename "${currentName}" to:`, currentName);
   if (!newName || newName.trim() === currentName) return;
   doRenamePlayer(pid, newName.trim());
@@ -1747,14 +1777,13 @@ async function doRenamePlayer(pid, name) {
   finally { loading(false); }
 }
 
-async function doDeletePlayer(pid, name) {
-  if (!confirm(`Delete "${name}"? This cannot be undone.`)) return;
+async function doDeletePlayer(pid) {
+  if (!confirm(`Delete "${_playerName(pid)}"? This cannot be undone.`)) return;
   loading(true);
   try {
     await apiFetch(`/players/${pid}`, { method:'DELETE' });
     currentGame.players = currentGame.players.filter(p => p.id !== pid);
     await _refreshGameView();
-    document.getElementById('add-player-section').style.display = currentGame.can_edit ? 'block' : 'none';
   } catch(e) { alert('Could not delete: ' + e.message); }
   finally { loading(false); }
 }
@@ -1765,7 +1794,7 @@ async function addPlayer() {
   const existing = currentGame.players.map(p => p.name.toLowerCase());
   if (existing.includes(name.toLowerCase())) { showError('add-player-error', `"${name}" is already in this game.`); return; }
   const activeCount = currentGame.players.filter(p => p.is_active).length;
-  if (activeCount >= 6) { showError('add-player-error', 'Already 6 active players. Deactivate one before adding more.'); return; }
+  if (activeCount >= MAX_PLAYERS) { showError('add-player-error', `Already ${MAX_PLAYERS} active players. Deactivate one before adding more.`); return; }
   loading(true);
   try {
     const player = await apiFetch(`/games/${currentGame.id}/players`, { method:'POST', body: JSON.stringify({ name }) });
@@ -1773,7 +1802,6 @@ async function addPlayer() {
     currentGame.players.push(player);
     document.getElementById('new-player-name').value = '';
     await _refreshGameView();
-    document.getElementById('add-player-section').style.display = currentGame.can_edit ? 'block' : 'none';
   } catch(e) { showError('add-player-error', e.message); }
   finally { loading(false); }
 }
@@ -1785,8 +1813,7 @@ async function refreshScoreboard() {
   try {
     const board = await apiFetch(`/games/${currentGame.id}/scoreboard`);
     currentGame._lastBoard = board;
-    const canEdit = !!currentGame.can_edit && !!currentGame.is_active;
-    renderPlayerRoster(currentGame.players, canEdit, board);
+    renderPlayerRoster(currentGame.players, _canEditGame(), board);
     renderScoreboard(currentGame.players, board);
   } catch(e) { /* silent on auto-refresh; manual refresh shows alert below */ throw e; }
   finally {
@@ -1820,46 +1847,72 @@ function toggleScoreboardCollapse() {
   if (chevron) chevron.style.transform = _scoreboardCollapsed ? 'rotate(180deg)' : '';
 }
 
+// ── Scoreboard helpers (shared by the full and condensed views) ───────────────
+// Currency symbols are read from the currency <select>, so adding a currency
+// there is the only change needed.
+const CURRENCY_SYMBOLS = Object.fromEntries(
+  [...document.querySelectorAll('#currency-select option')].map(o => [o.value, o.dataset.symbol || o.value])
+);
+function currencySymbol(code) { return CURRENCY_SYMBOLS[code] || code || ''; }
+
+function fmtPts(n) { return n > 0 ? `+${n}` : `${n}`; }
+
+function entryIcon(e) {
+  if (e.is_winner)        return ` <span class="winner-icon">👑</span>`;
+  if (e.is_punished)      return ` <span class="unseen-icon" title="Penalized">⚖</span>`;
+  if (e.status === 'unseen') return ` <span class="unseen-icon">🙈</span>`;
+  return '';
+}
+
+function playerHeaderRow(players) {
+  return `<tr><th style="text-align:left">Hand</th>${players.map(p =>
+    `<th class="player-th ${p.is_active ? '' : 'inactive-th'}">${esc(p.name)}</th>`).join('')}</tr>`;
+}
+
+// Total-points cells, with the money amount underneath when a stake is set
+function totalCells(players, totals, tag, extraStyle = '') {
+  const stake = parseFloat(currentGame?.stake_per_point) || 0;
+  const sym   = currencySymbol(currentGame?.currency);
+  return players.map(p => {
+    const t = totals[p.id] ?? 0;
+    const money = stake > 0
+      ? `<div style="font-family:'DM Mono',monospace;font-size:10px;opacity:.7;margin-top:1px">${t < 0 ? '-' : ''}${sym}${Math.abs(t * stake).toFixed(2)}</div>`
+      : '';
+    return `<${tag} class="${ptsClass(t)}" style="font-family:'Playfair Display',serif;font-size:16px;font-weight:700;text-align:center;${extraStyle}">${fmtPts(t)}${money}</${tag}>`;
+  }).join('');
+}
+
+function handCells(players, hand) {
+  const byPlayer = {}; (hand.entries || []).forEach(e => { byPlayer[e.player_id] = e; });
+  return players.map(p => {
+    const e = byPlayer[p.id];
+    if (!e) return `<td style="color:var(--text-mute)">—</td>`;
+    return `<td class="${ptsClass(e.points)}">${fmtPts(e.points)}${entryIcon(e)}</td>`;
+  }).join('');
+}
+
+function handLabel(hand) {
+  const bb = hand.better_game ? `<span class="better-badge">2×</span>` : '';
+  return `<td class="hand-label">${hand.hand_number}${bb} <span style="color:var(--text-mute);font-size:9px">▸</span></td>`;
+}
+
 function renderCondensedScoreboard(players, board) {
   const { hands, totals } = board;
   const thead = document.getElementById('score-thead-condensed');
   const tbody = document.getElementById('score-tbody-condensed');
   if (!thead || !tbody) return;
 
-  thead.innerHTML = `<tr><th style="text-align:left">Hand</th>${players.map(p =>
-    `<th class="player-th ${p.is_active ? '' : 'inactive-th'}">${esc(p.name)}</th>`).join('')}</tr>`;
-
-  if (!hands.length) { tbody.innerHTML = ''; return; }
-
-  const stake2   = parseFloat(currentGame?.stake_per_point) || 0;
-  const sym2     = ({ USD:'$', NPR:'Rs', EUR:'€', GBP:'£', INR:'₹', CAD:'C$' })[currentGame?.currency] || (currentGame?.currency || '');
-  const maxT = Math.max(...players.map(p => totals[p.id] ?? 0));
-  const totalCells = players.map(p => {
-    const t   = totals[p.id] ?? 0;
-    const cls = ptsClass(t);
-    const money = stake2 > 0
-      ? `<div style="font-family:'DM Mono',monospace;font-size:10px;opacity:.7;margin-top:1px">${t >= 0 ? sym2 : '-'+sym2}${Math.abs(t * stake2).toFixed(2)}</div>`
-      : '';
-    return `<td class="${cls}" style="font-family:'Playfair Display',serif;font-size:16px;font-weight:700;text-align:center">${t > 0 ? '+'+t : t}${money}</td>`;
-  }).join('');
+  if (!hands.length) { thead.innerHTML = ''; tbody.innerHTML = ''; return; }
+  thead.innerHTML = playerHeaderRow(players);
 
   const lastHand = hands[hands.length - 1];
-  const byPlayer = {}; (lastHand.entries||[]).forEach(e => { byPlayer[e.player_id] = e; });
-  const bb = lastHand.better_game ? `<span class="better-badge">2×</span>` : '';
-  const lastCells = players.map(p => {
-    const e = byPlayer[p.id]; if (!e) return `<td style="color:var(--text-mute)">—</td>`;
-    const icon = e.is_winner ? ` <span class="winner-icon">👑</span>` : e.is_punished ? ` <span class="unseen-icon" title="Penalized">⚖</span>` : e.status === 'unseen' ? ` <span class="unseen-icon">🙈</span>` : '';
-    return `<td class="${ptsClass(e.points)}">${e.points > 0 ? '+'+e.points : e.points}${icon}</td>`;
-  }).join('');
-
   tbody.innerHTML = `
     <tr>
       <td class="hand-label" style="font-family:'DM Mono',monospace;font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--text-dim)">Total</td>
-      ${totalCells}
+      ${totalCells(players, totals, 'td')}
     </tr>
     <tr class="clickable-row" onclick="toggleScoreboardCollapse()">
-      <td class="hand-label">${lastHand.hand_number}${bb} <span style="color:var(--text-mute);font-size:9px">▸</span></td>
-      ${lastCells}
+      ${handLabel(lastHand)}${handCells(players, lastHand)}
     </tr>`;
 }
 
@@ -1872,60 +1925,29 @@ function renderScoreboard(players, board) {
   const empty = document.getElementById('scoreboard-empty');
   const table = document.querySelector('.score-table');
 
-  thead.innerHTML = `<tr><th style="text-align:left">Hand</th>${players.map(p =>
-    `<th class="player-th ${p.is_active ? '' : 'inactive-th'}">${esc(p.name)}</th>`).join('')}</tr>`;
-
+  tfoot.innerHTML = '';
   if (!hands.length) {
-    tbody.innerHTML = ''; tfoot.innerHTML = '';
-    thead.innerHTML = `<tr><th style="text-align:left">Hand</th>${players.map(p =>
-      `<th class="player-th ${p.is_active ? '' : 'inactive-th'}">${esc(p.name)}</th>`).join('')}</tr>`;
-    // Clear condensed view so previous game's data doesn't bleed through
-    const ct = document.getElementById('score-thead-condensed');
-    const cb = document.getElementById('score-tbody-condensed');
-    if (ct) ct.innerHTML = '';
-    if (cb) cb.innerHTML = '';
+    thead.innerHTML = playerHeaderRow(players);
+    tbody.innerHTML = '';
+    renderCondensedScoreboard(players, board);  // clears it so a previous game doesn't bleed through
     empty.style.display = 'block'; table.style.display = 'none'; return;
   }
   empty.style.display = 'none'; table.style.display = '';
-  tfoot.innerHTML = '';
-
-  const stake    = parseFloat(currentGame.stake_per_point) || 0;
-  const currency = currentGame.currency || 'USD';
-  const symMap   = { USD:'$', NPR:'Rs', EUR:'€', GBP:'£', INR:'₹', CAD:'C$' };
-  const sym      = symMap[currency] || currency;
-
-  const maxT = Math.max(...players.map(p => totals[p.id] ?? 0));
-  const totalCells = players.map(p => {
-    const t   = totals[p.id] ?? 0;
-    const cls = ptsClass(t);
-    const money = stake > 0
-      ? `<div style="font-family:'DM Mono',monospace;font-size:10px;opacity:.7;margin-top:1px">${t >= 0 ? sym : '-'+sym}${Math.abs(t * stake).toFixed(2)}</div>`
-      : '';
-    return `<th class="${cls}" style="font-family:'Playfair Display',serif;font-size:16px;font-weight:700;padding-bottom:10px;text-align:center">${t > 0 ? '+'+t : t}${money}</th>`;
-  }).join('');
 
   thead.innerHTML = `
-    <tr><th style="text-align:left">Hand</th>${players.map(p =>
-      `<th class="player-th ${p.is_active ? '' : 'inactive-th'}">${esc(p.name)}</th>`).join('')}</tr>
+    ${playerHeaderRow(players)}
     <tr>
       <th style="text-align:left;font-family:'DM Mono',monospace;font-size:10px;color:var(--text-dim);font-weight:400;letter-spacing:1px;padding-bottom:10px">TOTAL</th>
-      ${totalCells}
+      ${totalCells(players, totals, 'th', 'padding-bottom:10px')}
     </tr>
     <tr><td colspan="${players.length+1}" style="padding:0;border-bottom:2px solid var(--border)"></td></tr>`;
 
   tbody.innerHTML = hands.map((h, idx) => {
-    const byPlayer = {}; (h.entries||[]).forEach(e => { byPlayer[e.player_id] = e; });
     const rowId  = `expand-${h.id}`;
     const isLast = idx === hands.length - 1;
-    const bb = h.better_game ? `<span class="better-badge">2×</span>` : '';
-    const cells = players.map(p => {
-      const e = byPlayer[p.id]; if (!e) return `<td style="color:var(--text-mute)">—</td>`;
-      const icon = e.is_winner ? ` <span class="winner-icon">👑</span>` : e.is_punished ? ` <span class="unseen-icon" title="Penalized">⚖</span>` : e.status === 'unseen' ? ` <span class="unseen-icon">🙈</span>` : '';
-      return `<td class="${ptsClass(e.points)}">${e.points > 0 ? '+'+e.points : e.points}${icon}</td>`;
-    }).join('');
     return `
       <tr class="clickable-row" onclick="toggleHandDetail('${rowId}')">
-        <td class="hand-label">${h.hand_number}${bb} <span style="color:var(--text-mute);font-size:9px">▸</span></td>${cells}
+        ${handLabel(h)}${handCells(players, h)}
       </tr>
       <tr class="hand-expand-row" id="${rowId}">
         <td colspan="${players.length+1}">${renderHandDetail(h, players, isLast)}</td>
@@ -1943,13 +1965,14 @@ function renderHandDetail(hand, players, isLast) {
     if (!e) return `<div class="hand-detail-card" style="opacity:.3"><div class="hd-name">${esc(p.name)}</div><div class="hd-row"><span>Not in hand</span></div></div>`;
     const pts = e.points;
     return `<div class="hand-detail-card">
-      <div class="hd-name">${esc(p.name)} ${e.is_winner ? '👑' : e.is_punished ? '⚖' : e.status === 'unseen' ? '🙈' : ''}</div>
+      <div class="hd-name">${esc(p.name)}${entryIcon(e)}</div>
       <div class="hd-row"><span>Status</span><span>${e.is_punished ? 'Penalized' : e.status.charAt(0).toUpperCase()+e.status.slice(1)}</span></div>
       <div class="hd-row"><span>Maal</span><span>${e.maal}</span></div>
-      <div class="hd-row"><span>Pts</span><span class="${ptsClass(pts)}">${pts > 0 ? '+'+pts : pts}</span></div>
+      <div class="hd-row"><span>Pts</span><span class="${ptsClass(pts)}">${fmtPts(pts)}</span></div>
     </div>`;
   }).join('');
-  const editBtn = (isLast && currentGame?.can_edit)
+  // Hide for hands still syncing (their id is a temporary "opt-…" string) and for ended games
+  const editBtn = (isLast && currentGame?.can_edit && currentGame?.is_active && typeof hand.id === 'number')
     ? `<div style="margin-top:10px"><button class="btn-ghost btn-sm" onclick="editLastHand(${hand.id})">✏️ Edit this hand</button></div>`
     : '';
   return `${note}<div class="hand-detail-grid">${cards}</div>${editBtn}`;
@@ -1959,7 +1982,7 @@ function toggleHandDetail(id) { document.getElementById(id)?.classList.toggle('o
 // ── Add Hand ──────────────────────────────────────────────────────────────────
 function showAddHand() {
   const active = currentGame?.players.filter(p => p.is_active) || [];
-  if (active.length < 2) { alert('At least 2 players must be active.'); return; }
+  if (active.length < MIN_PLAYERS) { alert(`At least ${MIN_PLAYERS} players must be active.`); return; }
   _editingHandId = null;
   handEntries = active.map(p => ({ player_id: p.id, name: p.name, status: 'unseen', maal: null, is_winner: false }));
   isBetterGame = false; renderBetterGameToggle(); renderHandEntries(); _checkHandReady();
@@ -2069,15 +2092,13 @@ function _computePointsLocally(entries, betterGame, penaltySeen, penaltyUnseen, 
   result.forEach(e => { if (e.is_punished) e.status = 'unseen'; });
   const winner = result.find(e => e.is_winner);
 
-  // Apply duplee bonus to winner's effective maal
-  if (winner && winner.status === 'duplee' && dupleeBonus > 0) {
-    winner.maal = (winner.maal ?? 0) + dupleeBonus;
-  }
-
   // Zero unseen maal
   result.forEach(e => { if (e.status === 'unseen') e.maal = 0; });
 
-  const totalMaal = result.reduce((s, e) => s + (e.maal ?? 0), 0);
+  // Duplee bonus counts toward the winner's maal for scoring only; the stored
+  // maal stays as entered (matches the server) so edits don't re-add it.
+  const bonus = (winner && winner.status === 'duplee' && dupleeBonus > 0) ? dupleeBonus : 0;
+  const totalMaal = result.reduce((s, e) => s + (e.maal ?? 0), 0) + bonus;
   let nonWinnerTotal = 0;
   result.forEach(e => {
     if (e.is_winner) return;
@@ -2143,8 +2164,7 @@ function goToCurrentGame() { if (currentGame) openGame(currentGame.id); else sho
 // Use this after optimistic updates — switches to game screen without a full reload
 function goToCurrentGameInPlace() {
   if (!currentGame) { showScreen('screen-home'); return; }
-  const canEdit = !!currentGame.can_edit && !!currentGame.is_active;
-  renderPlayerRoster(currentGame.players, canEdit, currentGame._lastBoard);
+  renderPlayerRoster(currentGame.players, _canEditGame(), currentGame._lastBoard);
   renderScoreboard(currentGame.players, currentGame._lastBoard);
   showScreen('screen-game');
 }
@@ -2172,13 +2192,22 @@ async function finalizeHand() {
     currentGame.penalty_punish ?? 15,
   );
   const board = currentGame._lastBoard || { hands: [], totals: {} };
-  const nextHandNum = (board.hands.length ? Math.max(...board.hands.map(h => h.hand_number)) : 0) + 1;
+  const addPoints = (hand, sign) => (hand?.entries || []).forEach(e => {
+    board.totals[e.player_id] = (board.totals[e.player_id] ?? 0) + sign * e.points;
+  });
 
-  // Remove old hand if editing
-  if (editingId) board.hands = board.hands.filter(h => h.id !== editingId);
+  // When editing, take the old hand (and its points) out; keep it so a failed
+  // save can put it back. The server replaces it atomically, so it's never lost.
+  const oldHand = editingId ? board.hands.find(h => h.id === editingId) : null;
+  if (oldHand) {
+    board.hands = board.hands.filter(h => h !== oldHand);
+    addPoints(oldHand, -1);
+  }
+  const handNum = oldHand ? oldHand.hand_number
+    : (board.hands.length ? Math.max(...board.hands.map(h => h.hand_number)) : 0) + 1;
 
   const optimisticHand = {
-    id: `opt-${Date.now()}`, hand_number: nextHandNum,
+    id: `opt-${Date.now()}`, hand_number: handNum,
     better_game: isBetterGame, played_at: new Date().toISOString(),
     entries: scored.map(e => ({
       player_id: e.player_id, player_name: e.name,
@@ -2188,12 +2217,7 @@ async function finalizeHand() {
     _optimistic: true,
   };
   board.hands.push(optimisticHand);
-  scored.forEach(e => {
-    board.totals[e.player_id] = (board.totals[e.player_id] ?? 0) + e.points;
-    if (editingId) {
-      // Undo the old hand's contribution — we don't have it, so refresh will fix
-    }
-  });
+  addPoints(optimisticHand, +1);
   currentGame._lastBoard = board;
 
   // Navigate immediately — user sees result now
@@ -2203,27 +2227,35 @@ async function finalizeHand() {
   // ── Background sync (sequential queue) ────────────────────────────────────
   _syncQueue = _syncQueue.then(async () => {
     try {
-      if (editingId) await apiFetch(`/hands/${editingId}`, { method: 'DELETE' });
-      await apiFetch(`/games/${gameId}/hands`, { method:'POST', body: JSON.stringify(payload) });
-      // Server confirmed — quietly refresh to get canonical data
-      if (currentGame?.id === gameId) {
-        const fresh = await apiFetch(`/games/${gameId}/scoreboard`);
-        currentGame._lastBoard = fresh;
-        if (document.getElementById('screen-game')?.classList.contains('active')) {
-          renderScoreboard(currentGame.players, fresh);
-        }
-      }
+      if (editingId) await apiFetch(`/hands/${editingId}`, { method: 'PUT', body: JSON.stringify(payload) });
+      else           await apiFetch(`/games/${gameId}/hands`, { method: 'POST', body: JSON.stringify(payload) });
     } catch(err) {
-      // Roll back optimistic hand from board
-      if (currentGame?.id === gameId && currentGame._lastBoard) {
-        currentGame._lastBoard.hands = currentGame._lastBoard.hands.filter(h => h.id !== optimisticHand.id);
-        scored.forEach(e => { currentGame._lastBoard.totals[e.player_id] = (currentGame._lastBoard.totals[e.player_id] ?? 0) - e.points; });
+      // Roll back: drop the optimistic hand and, if editing, restore the original
+      if (currentGame?.id === gameId && currentGame._lastBoard === board) {
+        board.hands = board.hands.filter(h => h !== optimisticHand);
+        addPoints(optimisticHand, -1);
+        if (oldHand) {
+          board.hands.push(oldHand);
+          board.hands.sort((a, b) => a.hand_number - b.hand_number);
+          addPoints(oldHand, +1);
+        }
         if (document.getElementById('screen-game')?.classList.contains('active')) {
           renderScoreboard(currentGame.players, currentGame._lastBoard);
         }
       }
       _showSyncError(err.message);
+      return;
     }
+    // Saved — quietly refresh to get canonical data (a failure here just
+    // leaves the optimistic view until the next refresh; nothing to roll back)
+    if (currentGame?.id !== gameId) return;
+    try {
+      const fresh = await apiFetch(`/games/${gameId}/scoreboard`);
+      currentGame._lastBoard = fresh;
+      if (document.getElementById('screen-game')?.classList.contains('active')) {
+        renderScoreboard(currentGame.players, fresh);
+      }
+    } catch(_) { /* next manual/auto refresh will fix it */ }
   });
 }
 
@@ -2257,17 +2289,8 @@ async function doResumeGame() {
   try {
     await apiFetch(`/games/${currentGame.id}/resume`, { method: 'POST' });
     currentGame.is_active = true;
-    const isOwner  = !!currentGame.is_owner;
-    const isEditor = !!currentGame.can_edit;
-    document.getElementById('add-hand-btn').style.display         = isEditor ? '' : 'none';
-    document.getElementById('end-game-btn').style.display         = isEditor ? '' : 'none';
-    document.getElementById('add-player-section').style.display   = isEditor ? 'block' : 'none';
-    document.getElementById('share-btn').style.display            = '';
-    document.getElementById('game-settings-btn').style.display    = isOwner ? '' : 'none';
-    document.getElementById('resume-game-header-btn').style.display = 'none';
-    document.getElementById('settlement-panel').style.display     = 'none';
-    document.getElementById('game-title-text').querySelectorAll('.ended-badge').forEach(b => b.remove());
-    renderPlayerRoster(currentGame.players, isEditor, currentGame._lastBoard);
+    _applyGameStateUI();
+    renderScoreboard(currentGame.players, currentGame._lastBoard);  // re-shows Edit on last hand
   } catch(e) { alert('Could not resume: ' + e.message); }
   finally { loading(false); }
 }
@@ -2281,33 +2304,10 @@ async function confirmEndGame() {
   try {
     await apiFetch(`/games/${currentGame.id}/end`, { method: 'POST' });
     currentGame.is_active = false;
-    _applyEndedGameUI();
+    _applyGameStateUI();
+    renderScoreboard(currentGame.players, currentGame._lastBoard);  // hides Edit on last hand
   } catch(e) { alert('Could not end game: ' + e.message); }
   finally { loading(false); }
-}
-
-function _applyEndedGameUI() {
-  // Lock out owner controls
-  document.getElementById('add-hand-btn').style.display       = 'none';
-  document.getElementById('end-game-btn').style.display       = 'none';
-  document.getElementById('game-settings-btn').style.display  = 'none';
-  document.getElementById('add-player-section').style.display = 'none';
-  document.getElementById('share-btn').style.display          = 'none';
-  // Show resume button (owner only)
-  const resumeHeaderBtn = document.getElementById('resume-game-header-btn');
-  if (resumeHeaderBtn) resumeHeaderBtn.style.display = currentGame?.can_edit ? '' : 'none';
-  // Re-render player roster as read-only (game ended, no editing regardless of ownership)
-  if (currentGame) {
-    renderPlayerRoster(currentGame.players, false, currentGame._lastBoard);
-  }
-  // Show/hide resume button based on ownership is handled above
-  // Show ended badge in title
-  const titleEl = document.getElementById('game-title-text');
-  if (titleEl && !titleEl.querySelector('.ended-badge')) {
-    titleEl.insertAdjacentHTML('beforeend',
-      ' <span class="ended-badge" style="font-family:\'DM Mono\',monospace;font-size:9px;text-transform:uppercase;letter-spacing:1px;color:var(--red-lt);border:1px solid rgba(192,57,43,.4);border-radius:4px;padding:2px 6px;vertical-align:middle">Ended</span>');
-  }
-  renderSettlementPanel();
 }
 
 function renderSettlementPanel() {
@@ -2316,8 +2316,7 @@ function renderSettlementPanel() {
   const { totals } = board;
   const players  = currentGame.players;
   const stake    = parseFloat(currentGame.stake_per_point) || 0;
-  const symMap   = { USD:'$', NPR:'Rs', EUR:'€', GBP:'£', INR:'₹', CAD:'C$', AUD:'A$', JPY:'¥', CHF:'Fr', SGD:'S$' };
-  const sym      = symMap[currentGame.currency] || currentGame.currency || '';
+  const sym      = currencySymbol(currentGame.currency);
 
   const winner = players.reduce((best, p) =>
     (totals[p.id] ?? 0) > (totals[best.id] ?? 0) ? p : best, players[0]);
@@ -2632,7 +2631,7 @@ async function adminOpenGame(gameId, userId) {
     if (!gameRes.ok)  throw new Error(game.error  || 'Failed to load game');
     if (!boardRes.ok) throw new Error(board.error || 'Failed to load scoreboard');
 
-    currentGame = { ...game, is_owner: false };
+    currentGame = { ...game, is_owner: false, can_edit: false };  // read-only view
     currentGame._lastBoard = board;
     _adminMode  = true;
     _scoreboardCollapsed = false;
@@ -2643,18 +2642,9 @@ async function adminOpenGame(gameId, userId) {
     document.getElementById('game-title-text').textContent      = game.name;
     document.getElementById('hand-game-breadcrumb').textContent  = game.name;
     _renderGameBreadcrumb(game.name);
-    document.getElementById('add-hand-btn').style.display       = 'none';
-    document.getElementById('end-game-btn').style.display       = 'none';
-    document.getElementById('game-settings-btn').style.display  = 'none';
-    document.getElementById('share-btn').style.display          = 'none';
-    document.getElementById('add-player-section').style.display = 'none';
-    document.getElementById('settlement-panel').style.display   = 'none';
-    const titleEl = document.getElementById('game-title-text');
-    titleEl.querySelectorAll('.ended-badge').forEach(b => b.remove());
     document.getElementById('new-player-name').value = '';
-    renderPlayerRoster(game.players, false, board);
     renderScoreboard(game.players, board);
-    if (!game.is_active) _applyEndedGameUI();
+    _applyGameStateUI();
     showScreen('screen-game');
   } catch(e) { alert('Could not load game: ' + e.message); }
   finally { loading(false); }
