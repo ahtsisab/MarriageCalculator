@@ -1626,6 +1626,7 @@ async function openGame(gameId) {
     document.getElementById('end-game-btn').style.display         = canEdit ? '' : 'none';
     document.getElementById('add-player-section').style.display   = canEdit ? 'block' : 'none';
     document.getElementById('game-settings-btn').style.display    = canEdit ? '' : 'none';
+    document.getElementById('share-btn').style.display            = game.is_active ? '' : 'none';
     document.getElementById('resume-game-header-btn').style.display = 'none'; // set by _applyEndedGameUI if needed
 
     renderPlayerRoster(game.players, canEdit, board);
@@ -2222,6 +2223,7 @@ async function doResumeGame() {
     document.getElementById('end-game-btn').style.display         = isOwner ? '' : 'none';
     document.getElementById('add-player-section').style.display   = isOwner ? 'block' : 'none';
     document.getElementById('share-btn').style.display            = '';
+    document.getElementById('game-settings-btn').style.display    = isOwner ? '' : 'none';
     document.getElementById('resume-game-header-btn').style.display = 'none';
     document.getElementById('settlement-panel').style.display     = 'none';
     document.getElementById('game-title-text').querySelectorAll('.ended-badge').forEach(b => b.remove());
@@ -2580,6 +2582,8 @@ async function adminOpenGame(gameId, userId) {
     _renderGameBreadcrumb(game.name);
     document.getElementById('add-hand-btn').style.display       = 'none';
     document.getElementById('end-game-btn').style.display       = 'none';
+    document.getElementById('game-settings-btn').style.display  = 'none';
+    document.getElementById('share-btn').style.display          = 'none';
     document.getElementById('add-player-section').style.display = 'none';
     document.getElementById('settlement-panel').style.display   = 'none';
     const titleEl = document.getElementById('game-title-text');
