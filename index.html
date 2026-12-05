@@ -227,6 +227,18 @@ button {
 .btn-resume { border: 1px solid rgba(39,174,96,.35); color: var(--green-lt); }
 .btn-resume:hover { background: rgba(39,174,96,.08); border-color: rgba(39,174,96,.6); }
 .btn-sm { padding: 7px 14px; font-size: 11px; min-height: 36px; }
+
+/* Buttons with an icon + label: label on wide screens, icon only on phones */
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.icon-btn .btn-icon {
+  display: none; width: 16px; height: 16px; flex-shrink: 0;
+  fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+@media (max-width: 599px) {
+  .icon-btn { padding: 7px 10px; min-width: 38px; }
+  .icon-btn .btn-icon  { display: block; }
+  .icon-btn .btn-label { display: none; }
+}
 .btn-full { width: 100%; }
 
 /* ── Inputs ── */
@@ -731,7 +743,7 @@ body {
       <div style="border:1px solid var(--gold-dim);border-radius:8px;overflow:hidden;margin-bottom:14px;background:rgba(201,168,76,.03)">
         <div onclick="toggleGameOptions()"
              style="display:flex;justify-content:space-between;align-items:center;padding:11px 14px;cursor:pointer;user-select:none;background:rgba(201,168,76,.06)">
-          <span style="font-family:'DM Mono',monospace;font-size:10px;text-transform:uppercase;letter-spacing:1.5px;color:var(--gold-dim)">⚙ Game Settings</span>
+          <span style="font-family:'DM Mono',monospace;font-size:10px;text-transform:uppercase;letter-spacing:1.5px;color:var(--gold-dim)">⚙ Settings</span>
           <span id="game-options-chevron" style="font-size:12px;color:var(--gold-dim);transition:transform .2s">▸</span>
         </div>
         <div id="game-options-body" style="display:none;padding:14px;border-top:1px solid var(--gold-dim)">
@@ -855,11 +867,25 @@ body {
     <div class="breadcrumb" id="game-breadcrumb-bar"></div>
     <div class="card-header">
       <h2 style="margin:0"><span class="suit">♥</span> <span id="game-title-text">Game</span></h2>
+      <!-- Header actions: text labels on wider screens, icons only on phones (see .icon-btn CSS).
+           Icons are from Feather (MIT licence) and inherit the button's text colour. -->
       <div style="display:flex;gap:8px">
-        <button class="btn-secondary btn-sm" id="share-btn" onclick="showShareDialog()">Share</button>
-        <button class="btn-secondary btn-sm" id="game-settings-btn" onclick="showGameSettings()" style="display:none">Game Settings</button>
-        <button class="btn-ghost btn-sm btn-end" id="end-game-btn" onclick="showEndGame()">End Game</button>
-        <button class="btn-ghost btn-sm btn-resume" id="resume-game-header-btn" onclick="doResumeGame()" style="display:none">Resume</button>
+        <button class="btn-secondary btn-sm icon-btn" id="share-btn" onclick="showShareDialog()" title="Share" aria-label="Share">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+          <span class="btn-label">Share</span>
+        </button>
+        <button class="btn-secondary btn-sm icon-btn" id="game-settings-btn" onclick="showGameSettings()" style="display:none" title="Settings" aria-label="Settings">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="btn-label">Settings</span>
+        </button>
+        <button class="btn-ghost btn-sm btn-end icon-btn" id="end-game-btn" onclick="showEndGame()" title="End Game" aria-label="End Game">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+          <span class="btn-label">End Game</span>
+        </button>
+        <button class="btn-ghost btn-sm btn-resume icon-btn" id="resume-game-header-btn" onclick="doResumeGame()" style="display:none" title="Resume" aria-label="Resume">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+          <span class="btn-label">Resume</span>
+        </button>
       </div>
     </div>
     <div class="card" style="margin-bottom:12px" data-suit="♣">
@@ -1045,7 +1071,7 @@ body {
 </div>
 <div id="game-settings-overlay" class="dialog-overlay">
   <div class="dialog-box">
-    <div class="dialog-title">⚙ Game Settings</div>
+    <div class="dialog-title">⚙ Settings</div>
     <div class="field" style="margin-bottom:12px">
       <label>Stake per Point</label>
       <div style="display:flex;gap:8px;align-items:center">
