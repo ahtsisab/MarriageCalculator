@@ -156,6 +156,82 @@ class TestScoring(unittest.TestCase):
         result = compute_points(entries)
         self.assertEqual(sum(e["points"] for e in result), 0)
 
+    # ── Penalty ("punished") ────────────────────────────────────────────────
+
+    def _readme_hand(self):
+        # The README's worked example: A wins Seen with 10, B Seen with 5, C Unseen
+        return self._make_entries([("seen", 10, True), ("seen", 5, False), ("unseen", 0, False)])
+
+    def test_readme_worked_examples(self):
+        """The three examples documented in README.md must stay true."""
+        from hand_model import compute_points
+        defaults = dict(penalty_seen=3, penalty_unseen=10, penalty_punish=15)
+        basic = compute_points(self._readme_hand(), **defaults)
+        self.assertEqual([e["points"] for e in basic], [28, -3, -25])
+
+        penalized = self._readme_hand(); penalized[1]["is_punished"] = True
+        self.assertEqual([e["points"] for e in compute_points(penalized, **defaults)], [55, -35, -20])
+
+        duplee = self._readme_hand(); duplee[0]["status"] = "duplee"
+        self.assertEqual([e["points"] for e in compute_points(duplee, duplee_bonus=5, **defaults)], [38, -8, -30])
+
+    def test_penalized_player_is_treated_as_unseen(self):
+        from hand_model import compute_points
+        entries = self._readme_hand()
+        entries[1].update(status="duplee", maal=40, is_punished=True)  # status and maal are overridden
+        result = compute_points(entries, penalty_punish=15)
+        self.assertEqual(result[1]["status"], "unseen")
+        self.assertEqual(result[1]["maal"], 0)
+        self.assertTrue(result[1]["is_punished"])
+        self.assertEqual(sum(e["points"] for e in result), 0)
+
+    def test_penalty_goes_to_the_winner(self):
+        from hand_model import compute_points
+        unseen = self._readme_hand(); unseen[1].update(status="unseen", maal=0)
+        penalized = self._readme_hand(); penalized[1]["is_punished"] = True
+        a = compute_points(unseen, penalty_punish=15)
+        b = compute_points(penalized, penalty_punish=15)
+        # Same as plain Unseen, except the penalized player pays 15 more to the winner
+        self.assertEqual(b[1]["points"], a[1]["points"] - 15)
+        self.assertEqual(b[0]["points"], a[0]["points"] + 15)
+        self.assertEqual(b[2]["points"], a[2]["points"])
+
+    def test_penalty_is_doubled_in_better_game(self):
+        from hand_model import compute_points
+        e = self._readme_hand(); e[1]["is_punished"] = True
+        normal = compute_points(e, penalty_punish=15)
+        better = compute_points(e, penalty_punish=15, better_game=True)
+        self.assertEqual([x["points"] * 2 for x in normal], [x["points"] for x in better])
+
+    def test_zero_penalty_matches_plain_unseen(self):
+        from hand_model import compute_points
+        unseen = self._readme_hand(); unseen[1].update(status="unseen", maal=0)
+        penalized = self._readme_hand(); penalized[1]["is_punished"] = True
+        self.assertEqual([x["points"] for x in compute_points(unseen, penalty_punish=0)],
+                         [x["points"] for x in compute_points(penalized, penalty_punish=0)])
+
+    def test_winner_cannot_be_penalized(self):
+        from hand_model import compute_points
+        e = self._readme_hand(); e[0]["is_punished"] = True
+        with self.assertRaises(ValueError):
+            compute_points(e, penalty_punish=15)
+
+    def test_does_not_mutate_input(self):
+        from hand_model import compute_points
+        e = self._readme_hand(); e[1]["is_punished"] = True
+        before = [dict(x) for x in e]
+        compute_points(e, penalty_punish=15)
+        self.assertEqual(e, before)
+
+    def test_player_count_limits(self):
+        from hand_model import compute_points
+        two = self._make_entries([("seen", 10, True), ("seen", 5, False)])
+        self.assertEqual(sum(x["points"] for x in compute_points(two)), 0)
+        with self.assertRaises(ValueError):
+            compute_points(self._make_entries([("seen", 10, True)]))
+        with self.assertRaises(ValueError):
+            compute_points(self._make_entries([("seen", 10, True)] + [("seen", 0, False)] * 6))
+
 
 # ════════════════════════════════════════════════════════════════════════════
 # 3. GAME MODEL — business logic
@@ -238,6 +314,74 @@ class TestGameModel(unittest.TestCase):
         self.assertFalse(get_game(g["id"])["is_active"])
         resume_game(g["id"])
         self.assertTrue(get_game(g["id"])["is_active"])
+
+
+class TestModelEdgeCases(unittest.TestCase):
+    """Model paths the HTTP routes can't easily reach."""
+
+    @classmethod
+    def setUpClass(cls):
+        import database
+        database.init_db()
+        from user_model import register
+        from game_model import create_game
+        cls.user = register("edge_case_user", "1234")
+        cls.game = create_game("Edge", ["A", "B", "C"], user_id=cls.user["id"])
+
+    def _entries(self):
+        p = self.game["players"]
+        return [{"player_id": p[0]["id"], "status": "seen", "maal": 10, "is_winner": True},
+                {"player_id": p[1]["id"], "status": "seen", "maal": 5,  "is_winner": False},
+                {"player_id": p[2]["id"], "status": "seen", "maal": 0,  "is_winner": False}]
+
+    def test_simultaneous_duplicate_saves_return_the_same_hand(self):
+        """Two copies of one hand racing: the loser hits the unique index and returns the winner's hand."""
+        from unittest import mock
+        import hand_model
+        first = hand_model.finalize_hand(self.game["id"], self._entries(), client_id="race-1")
+        real_lookup = hand_model.hand_id_by_client_id
+        calls = []
+        def lookup(game_id, client_id):
+            calls.append(client_id)
+            # Pretend the early duplicate check ran before the other copy was saved
+            return None if len(calls) == 1 else real_lookup(game_id, client_id)
+        with mock.patch.object(hand_model, "hand_id_by_client_id", side_effect=lookup):
+            second = hand_model.finalize_hand(self.game["id"], self._entries(), client_id="race-1")
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(len(calls), 2)  # early check + fallback after the insert failed
+        from game_model import get_scoreboard
+        ids = [h["id"] for h in get_scoreboard(self.game["id"])["hands"] if h["client_id"] == "race-1"]
+        self.assertEqual(ids, [first["id"]])
+
+    def test_model_level_duplicate_save_returns_existing(self):
+        import hand_model
+        a = hand_model.finalize_hand(self.game["id"], self._entries(), client_id="model-dup")
+        b = hand_model.finalize_hand(self.game["id"], self._entries(), client_id="model-dup")
+        self.assertEqual(a["id"], b["id"])
+
+    def test_missing_records_return_none(self):
+        from hand_model import get_hand
+        from game_model import get_game, get_player_game_id
+        self.assertIsNone(get_hand(999999))
+        self.assertIsNone(get_game(999999))
+        self.assertIsNone(get_player_game_id(999999))
+
+    def test_permission_checks_without_cached_membership(self):
+        """user_can_* fall back to a query when the game wasn't loaded with viewer_id."""
+        from user_model import register
+        from game_model import get_game, get_or_create_join_code, join_game_by_code, \
+            set_member_admin, user_can_access, user_can_edit
+        member = register("edge_member", "1234")
+        stranger = register("edge_stranger", "1234")
+        join_game_by_code(get_or_create_join_code(self.game["id"]), member["id"])
+        game = get_game(self.game["id"])          # no viewer_id → no cached membership
+        self.assertNotIn("_membership", game)
+        self.assertTrue(user_can_access(game, member["id"]))
+        self.assertFalse(user_can_edit(game, member["id"]))
+        self.assertFalse(user_can_access(game, stranger["id"]))
+        set_member_admin(self.game["id"], member["id"], True)
+        self.assertTrue(user_can_edit(game, member["id"]))
+        self.assertTrue(user_can_edit(game, self.user["id"]))  # owner, no query needed
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -543,6 +687,394 @@ class TestRoutes(unittest.TestCase):
         self.assertIn("SuggestA", names)
 
 
+class TestRoutesCoverage(unittest.TestCase):
+    """Security, permissions and the endpoints TestRoutes doesn't exercise."""
+
+    _n = 0
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from app import create_app
+        except ModuleNotFoundError:
+            raise unittest.SkipTest("flask not installed — skipping route tests")
+        cls.client = create_app().test_client()
+
+    # ── helpers ─────────────────────────────────────────────────────────────
+    def _user(self, prefix="u"):
+        """Register a fresh user; returns (headers, user_json)."""
+        TestRoutesCoverage._n += 1
+        r = self.client.post("/api/auth/register", json={"name": f"{prefix}_{TestRoutesCoverage._n}", "pin": "1234"})
+        data = r.get_json()
+        return {"Authorization": f"Bearer {data['token']}"}, data
+
+    def _game(self, headers, players=("A", "B", "C", "D"), **opts):
+        r = self.client.post("/api/games", json={"name": "Cov", "players": list(players), **opts}, headers=headers)
+        self.assertEqual(r.status_code, 201, r.get_json())
+        return r.get_json()
+
+    def _hand_body(self, g, **extra):
+        p = g["players"]
+        return {"better_game": False, **extra, "entries": [
+            {"player_id": p[0]["id"], "status": "seen", "maal": 10, "is_winner": True},
+            {"player_id": p[1]["id"], "status": "seen", "maal": 5,  "is_winner": False},
+            {"player_id": p[2]["id"], "status": "seen", "maal": 0,  "is_winner": False}]}
+
+    def _join(self, g, owner_h, member_h, admin=False, member=None):
+        code = self.client.post(f"/api/games/{g['id']}/share", headers=owner_h).get_json()["join_code"]
+        self.assertEqual(self.client.post("/api/games/join", json={"code": code}, headers=member_h).status_code, 200)
+        if admin:
+            self.client.put(f"/api/games/{g['id']}/members/{member['id']}/admin", json={"is_admin": True}, headers=owner_h)
+
+    # ── 1. Security ─────────────────────────────────────────────────────────
+    def test_tampered_tokens_rejected(self):
+        h, _ = self._user()
+        token = h["Authorization"][7:]
+        payload, sig = token.rsplit(".", 1)
+        bad_sig = f"{payload}.{'0' if sig[0] != '0' else '1'}{sig[1:]}"
+        import base64, json as _json
+        forged_payload = base64.urlsafe_b64encode(_json.dumps({"uid": 1, "name": "x", "exp": 9999999999}).encode()).decode()
+        for bad in (bad_sig, f"{forged_payload}.{sig}", "garbage", "", "a.b.c"):
+            r = self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {bad}"})
+            self.assertEqual(r.status_code, 401, bad)
+        self.assertEqual(self.client.get("/api/auth/me", headers={"Authorization": f"Basic {token}"}).status_code, 401)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
+
+    def test_expired_token_rejected(self):
+        import routes, json as _json, base64, hmac, hashlib, time
+        payload = base64.urlsafe_b64encode(_json.dumps({"uid": 1, "name": "x", "exp": int(time.time()) - 5}).encode()).decode()
+        sig = hmac.new(routes._secret(), payload.encode(), hashlib.sha256).hexdigest()
+        r = self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {payload}.{sig}"})
+        self.assertEqual(r.status_code, 401)
+
+    def test_strangers_cannot_see_or_change_a_game(self):
+        owner, _ = self._user("owner")
+        stranger, _ = self._user("stranger")
+        g = self._game(owner)
+        hand = self.client.post(f"/api/games/{g['id']}/hands", json=self._hand_body(g), headers=owner).get_json()
+        pid = g["players"][3]["id"]
+        for method, url, body in [
+            ("get",    f"/api/games/{g['id']}", None),
+            ("get",    f"/api/games/{g['id']}/scoreboard", None),
+            ("get",    f"/api/games/{g['id']}/members", None),
+            ("post",   f"/api/games/{g['id']}/share", None),
+            ("get",    f"/api/hands/{hand['id']}", None),
+            ("post",   f"/api/games/{g['id']}/hands", self._hand_body(g)),
+            ("put",    f"/api/hands/{hand['id']}", self._hand_body(g)),
+            ("delete", f"/api/hands/{hand['id']}", None),
+            ("post",   f"/api/games/{g['id']}/players", {"name": "Z"}),
+            ("patch",  f"/api/players/{pid}", {"is_active": False}),
+            ("put",    f"/api/players/{pid}/name", {"name": "Z"}),
+            ("delete", f"/api/players/{pid}", None),
+            ("post",   f"/api/games/{g['id']}/end", None),
+            ("patch",  f"/api/games/{g['id']}/settings", {"stake_per_point": 1}),
+            ("delete", f"/api/games/{g['id']}", None),
+        ]:
+            r = getattr(self.client, method)(url, json=body, headers=stranger)
+            self.assertEqual(r.status_code, 403, f"{method.upper()} {url}")
+
+    def test_plain_members_can_view_but_not_change(self):
+        owner, _ = self._user("owner")
+        member, _ = self._user("member")
+        g = self._game(owner)
+        self._join(g, owner, member)
+        pid = g["players"][3]["id"]
+        self.assertEqual(self.client.get(f"/api/games/{g['id']}/scoreboard", headers=member).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/games/{g['id']}/members", headers=member).status_code, 200)
+        for method, url, body in [
+            ("post",   f"/api/games/{g['id']}/players", {"name": "Z"}),
+            ("patch",  f"/api/players/{pid}", {"is_active": False}),
+            ("put",    f"/api/players/{pid}/name", {"name": "Z"}),
+            ("delete", f"/api/players/{pid}", None),
+            ("post",   f"/api/games/{g['id']}/end", None),
+        ]:
+            r = getattr(self.client, method)(url, json=body, headers=member)
+            self.assertEqual(r.status_code, 403, f"{method.upper()} {url}")
+
+    # ── Players ─────────────────────────────────────────────────────────────
+    def test_add_player(self):
+        owner, _ = self._user()
+        g = self._game(owner, players=("A", "B", "C", "D", "E"))
+        url = f"/api/games/{g['id']}/players"
+        r = self.client.post(url, json={"name": "  Fay  "}, headers=owner)
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.get_json()["name"], "Fay")
+        self.assertTrue(r.get_json()["is_active"])
+        self.assertEqual(self.client.post(url, json={"name": "fay"}, headers=owner).status_code, 400)  # duplicate, any case
+        self.assertEqual(self.client.post(url, json={"name": "  "}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"name": "Gus"}, headers=owner).status_code, 400)  # 7th active
+
+    def test_switch_player_on_and_off(self):
+        owner, _ = self._user()
+        g = self._game(owner, players=("A", "B", "C"))
+        a, b, c = (p["id"] for p in g["players"])
+        r = self.client.patch(f"/api/players/{c}", json={"is_active": False}, headers=owner)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.get_json()["is_active"])
+        # Sending the same value again is harmless (the phone may resend)
+        self.assertEqual(self.client.patch(f"/api/players/{c}", json={"is_active": False}, headers=owner).status_code, 200)
+        # Can't go below 2 active players
+        self.assertEqual(self.client.patch(f"/api/players/{b}", json={"is_active": False}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/players/{c}", json={"is_active": True}, headers=owner).status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/players/{c}", json={}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.patch("/api/players/999999", json={"is_active": True}, headers=owner).status_code, 404)
+
+    def test_cannot_activate_a_seventh_player(self):
+        owner, _ = self._user()
+        g = self._game(owner, players=("A", "B", "C", "D", "E", "F"))
+        f = g["players"][5]["id"]
+        self.client.patch(f"/api/players/{f}", json={"is_active": False}, headers=owner)
+        self.client.post(f"/api/games/{g['id']}/players", json={"name": "G"}, headers=owner)
+        r = self.client.patch(f"/api/players/{f}", json={"is_active": True}, headers=owner)
+        self.assertEqual(r.status_code, 400)
+
+    def test_rename_player(self):
+        owner, _ = self._user()
+        g = self._game(owner)
+        a, b = g["players"][0]["id"], g["players"][1]["id"]
+        r = self.client.put(f"/api/players/{a}/name", json={"name": "Alice"}, headers=owner)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["name"], "Alice")
+        self.assertEqual(self.client.put(f"/api/players/{a}/name", json={"name": "alice"}, headers=owner).status_code, 200)  # own name, new case
+        self.assertEqual(self.client.put(f"/api/players/{b}/name", json={"name": "ALICE"}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.put(f"/api/players/{b}/name", json={"name": " "}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.put("/api/players/999999/name", json={"name": "X"}, headers=owner).status_code, 404)
+
+    def test_delete_player(self):
+        owner, _ = self._user()
+        g = self._game(owner)
+        self.client.post(f"/api/games/{g['id']}/hands", json=self._hand_body(g), headers=owner)
+        played, unplayed = g["players"][0]["id"], g["players"][3]["id"]
+        self.assertEqual(self.client.delete(f"/api/players/{played}", headers=owner).status_code, 400)
+        self.assertEqual(self.client.delete(f"/api/players/{unplayed}", headers=owner).status_code, 200)
+        names = [p["name"] for p in self.client.get(f"/api/games/{g['id']}", headers=owner).get_json()["players"]]
+        self.assertEqual(names, ["A", "B", "C"])
+        two = self._game(owner, players=("X", "Y"))
+        self.assertEqual(self.client.delete(f"/api/players/{two['players'][0]['id']}", headers=owner).status_code, 400)
+        self.assertEqual(self.client.delete("/api/players/999999", headers=owner).status_code, 404)
+
+    def test_admin_member_can_manage_roster(self):
+        owner, _ = self._user("owner")
+        admin_h, admin = self._user("admin")
+        g = self._game(owner)
+        self._join(g, owner, admin_h, admin=True, member=admin)
+        self.assertEqual(self.client.post(f"/api/games/{g['id']}/players", json={"name": "New"}, headers=admin_h).status_code, 201)
+        pid = g["players"][3]["id"]
+        self.assertEqual(self.client.put(f"/api/players/{pid}/name", json={"name": "Dee"}, headers=admin_h).status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/players/{pid}", json={"is_active": False}, headers=admin_h).status_code, 200)
+
+    # ── Settings ────────────────────────────────────────────────────────────
+    def test_settings(self):
+        owner, _ = self._user("owner")
+        admin_h, admin = self._user("admin")
+        g = self._game(owner, penalty_seen=4, penalty_unseen=12, penalty_punish=20)
+        self._join(g, owner, admin_h, admin=True, member=admin)
+        url = f"/api/games/{g['id']}/settings"
+        r = self.client.patch(url, json={"currency": "NPR", "stake_per_point": 10, "allow_better_game": True,
+                                         "duplee_bonus": 5, "penalty_seen": 99, "penalty_punish": 99}, headers=owner)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("_membership", r.get_json())
+        got = self.client.get(f"/api/games/{g['id']}", headers=owner).get_json()
+        self.assertEqual((got["currency"], float(got["stake_per_point"]), got["allow_better_game"], got["duplee_bonus"]),
+                         ("NPR", 10.0, True, 5))
+        # Points and penalty are fixed at creation
+        self.assertEqual((got["penalty_seen"], got["penalty_unseen"], got["penalty_punish"]), (4, 12, 20))
+        self.assertEqual(self.client.patch(url, json={"stake_per_point": 0}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.patch(url, json={"duplee_bonus": -1}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.patch(url, json={"stake_per_point": 1}, headers=admin_h).status_code, 403)
+
+    # ── Account ─────────────────────────────────────────────────────────────
+    def test_change_pin(self):
+        h, user = self._user("pin")
+        url = "/api/auth/change-pin"
+        self.assertEqual(self.client.post(url, json={"current_pin": "0000", "new_pin": "5678"}, headers=h).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"current_pin": "1234", "new_pin": "12a4"}, headers=h).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"current_pin": "1234", "new_pin": "123"}, headers=h).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"current_pin": "1234", "new_pin": "5678"}, headers=h).status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/login", json={"name": user["name"], "pin": "5678"}).status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/login", json={"name": user["name"], "pin": "1234"}).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"current_pin": "5678", "new_pin": "1111"}).status_code, 401)
+
+    def test_register_validation(self):
+        _, user = self._user("reg")
+        url = "/api/auth/register"
+        self.assertEqual(self.client.post(url, json={"name": user["name"].upper(), "pin": "1234"}).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"name": "   ", "pin": "1234"}).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"name": "newname_x", "pin": "12"}).status_code, 400)
+        self.assertEqual(self.client.post(url, json={"name": "newname_x", "pin": "abcd"}).status_code, 400)
+
+    def test_login_is_case_insensitive_and_logout_works(self):
+        _, user = self._user("CaseUser")
+        r = self.client.post("/api/auth/login", json={"name": user["name"].lower(), "pin": "1234"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/logout").get_json(), {"ok": True})
+
+    # ── Games ───────────────────────────────────────────────────────────────
+    def test_list_games_shows_owned_and_joined_newest_first(self):
+        me, _ = self._user("lister")
+        other, _ = self._user("other")
+        first = self._game(me)
+        joined = self._game(other)
+        self._join(joined, other, me)
+        unrelated = self._game(other)
+        latest = self._game(me)
+        games = self.client.get("/api/games", headers=me).get_json()
+        ids = [x["id"] for x in games]
+        self.assertEqual(ids, [latest["id"], joined["id"], first["id"]])
+        self.assertNotIn(unrelated["id"], ids)
+        owner_flags = {x["id"]: x["is_owner"] for x in games}
+        self.assertEqual(owner_flags, {latest["id"]: True, joined["id"]: False, first["id"]: True})
+
+    def test_delete_game(self):
+        owner, _ = self._user("owner")
+        admin_h, admin = self._user("admin")
+        g = self._game(owner)
+        self._join(g, owner, admin_h, admin=True, member=admin)
+        self.client.post(f"/api/games/{g['id']}/hands", json=self._hand_body(g), headers=owner)
+        self.assertEqual(self.client.delete(f"/api/games/{g['id']}", headers=admin_h).status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/games/{g['id']}", headers=owner).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/games/{g['id']}", headers=owner).status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/games/{g['id']}", headers=owner).status_code, 404)
+
+    def test_leave_game(self):
+        owner, _ = self._user("owner")
+        member, _ = self._user("member")
+        g = self._game(owner)
+        self._join(g, owner, member)
+        self.assertEqual(self.client.delete(f"/api/games/{g['id']}/leave", headers=owner).status_code, 400)
+        self.assertEqual(self.client.delete(f"/api/games/{g['id']}/leave", headers=member).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/games/{g['id']}", headers=member).status_code, 403)
+        self.assertEqual(self.client.delete("/api/games/999999/leave", headers=member).status_code, 404)
+
+    def test_join_errors_and_rejoin(self):
+        owner, _ = self._user("owner")
+        member, _ = self._user("member")
+        g = self._game(owner)
+        code = self.client.post(f"/api/games/{g['id']}/share", headers=owner).get_json()["join_code"]
+        self.assertEqual(self.client.post("/api/games/join", json={"code": ""}, headers=member).status_code, 400)
+        self.assertEqual(self.client.post("/api/games/join", json={"code": "ZZZZZ"}, headers=member).status_code, 400)
+        self.assertEqual(self.client.post("/api/games/join", json={"code": code}, headers=owner).status_code, 400)
+        r1 = self.client.post("/api/games/join", json={"code": code.lower()}, headers=member)
+        r2 = self.client.post("/api/games/join", json={"code": code}, headers=member)  # already a member: fine
+        self.assertEqual((r1.status_code, r2.status_code), (200, 200))
+        self.assertEqual(r1.get_json()["can_edit"], False)
+        self.assertNotIn("_membership", r1.get_json())
+        members = self.client.get(f"/api/games/{g['id']}/members", headers=owner).get_json()
+        self.assertEqual(len(members), 1)
+        self.assertEqual(members[0]["is_admin"], False)
+        # The share code stays the same
+        self.assertEqual(self.client.post(f"/api/games/{g['id']}/share", headers=owner).get_json()["join_code"], code)
+
+    def test_set_admin_errors(self):
+        owner, _ = self._user("owner")
+        _, stranger = self._user("stranger")
+        g = self._game(owner)
+        url = f"/api/games/{g['id']}/members/{stranger['id']}/admin"
+        self.assertEqual(self.client.put(url, json={}, headers=owner).status_code, 400)
+        self.assertEqual(self.client.put(url, json={"is_admin": True}, headers=owner).status_code, 400)  # not a member
+
+    def test_create_game_validation(self):
+        h, _ = self._user()
+        base = {"name": "V", "players": ["A", "B", "C"]}
+        for bad in ({**base, "name": "  "}, {**base, "players": "A,B"}, {**base, "players": ["A", 2]},
+                    {**base, "players": ["A"]}, {**base, "players": ["A", "a"]}, {**base, "stake_per_point": 0},
+                    {**base, "penalty_seen": -1}, {**base, "penalty_punish": -1}, {**base, "duplee_bonus": -1}):
+            self.assertEqual(self.client.post("/api/games", json=bad, headers=h).status_code, 400, bad)
+        g = self.client.post("/api/games", json=base, headers=h).get_json()
+        self.assertEqual((g["penalty_seen"], g["penalty_unseen"], g["penalty_punish"]), (3, 10, 15))
+        self.assertTrue(g["is_owner"] and g["can_edit"])
+
+    def test_end_game_twice_rejected(self):
+        h, _ = self._user()
+        g = self._game(h)
+        self.assertEqual(self.client.post(f"/api/games/{g['id']}/end", headers=h).status_code, 200)
+        self.assertEqual(self.client.post(f"/api/games/{g['id']}/end", headers=h).status_code, 400)
+
+    # ── Hands ───────────────────────────────────────────────────────────────
+    def test_hand_entry_validation(self):
+        h, _ = self._user()
+        g = self._game(h)
+        url = f"/api/games/{g['id']}/hands"
+        good = self._hand_body(g)
+        def with_entry0(**changes):
+            body = self._hand_body(g); body["entries"][0] = {**body["entries"][0], **changes}; return body
+        missing = self._hand_body(g); del missing["entries"][0]["maal"]
+        two_winners = self._hand_body(g); two_winners["entries"][1]["is_winner"] = True
+        for bad in ({"entries": "nope"}, {"entries": ["nope"]}, missing,
+                    with_entry0(status="blind"), with_entry0(maal=-1), with_entry0(maal=True),
+                    with_entry0(maal="10"), two_winners):
+            r = self.client.post(url, json=bad, headers=h)
+            self.assertEqual(r.status_code, 400, bad)
+            self.assertIn("error", r.get_json())
+        self.assertEqual(self.client.post(url, json=good, headers=h).status_code, 201)
+
+    def test_penalized_hand_through_the_api(self):
+        h, _ = self._user()
+        g = self._game(h, players=("A", "B", "C"))
+        body = self._hand_body(g)
+        body["entries"][2].update(status="unseen")
+        body["entries"][1]["is_punished"] = True
+        r = self.client.post(f"/api/games/{g['id']}/hands", json=body, headers=h)
+        self.assertEqual(r.status_code, 201)
+        e = {x["player_id"]: x for x in r.get_json()["entries"]}
+        b = e[g["players"][1]["id"]]
+        self.assertEqual((b["status"], b["maal"], b["is_punished"], b["points"]), ("unseen", 0, True, -35))
+        self.assertEqual(e[g["players"][0]["id"]]["points"], 55)
+        board = self.client.get(f"/api/games/{g['id']}/scoreboard", headers=h).get_json()
+        self.assertTrue(board["hands"][0]["entries"][1]["is_punished"])
+        winner_penalized = self._hand_body(g); winner_penalized["entries"][0]["is_punished"] = True
+        self.assertEqual(self.client.post(f"/api/games/{g['id']}/hands", json=winner_penalized, headers=h).status_code, 400)
+
+    def test_get_single_hand(self):
+        owner, _ = self._user("owner")
+        member, _ = self._user("member")
+        g = self._game(owner)
+        self._join(g, owner, member)
+        hand = self.client.post(f"/api/games/{g['id']}/hands", json=self._hand_body(g), headers=owner).get_json()
+        r = self.client.get(f"/api/hands/{hand['id']}", headers=member)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(r.get_json()["entries"]), 3)
+        self.assertEqual(self.client.get("/api/hands/999999", headers=owner).status_code, 404)
+        self.assertEqual(self.client.put("/api/hands/999999", json=self._hand_body(g), headers=owner).status_code, 404)
+        self.assertEqual(self.client.delete("/api/hands/999999", headers=owner).status_code, 404)
+
+    def test_cannot_edit_hands_in_an_ended_game(self):
+        h, _ = self._user()
+        g = self._game(h)
+        hand = self.client.post(f"/api/games/{g['id']}/hands", json=self._hand_body(g), headers=h).get_json()
+        self.client.post(f"/api/games/{g['id']}/end", headers=h)
+        self.assertEqual(self.client.put(f"/api/hands/{hand['id']}", json=self._hand_body(g), headers=h).status_code, 400)
+
+    # ── Admin panel ─────────────────────────────────────────────────────────
+    def test_admin_game_views(self):
+        h, _ = self._user()
+        g = self._game(h)
+        admin = {"Authorization": "Bearer adminpass"}
+        r = self.client.get(f"/api/admin/game/{g['id']}", headers=admin)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.get_json()["is_owner"])
+        self.assertEqual(self.client.get(f"/api/admin/game/{g['id']}/scoreboard", headers=admin).status_code, 200)
+        self.assertEqual(self.client.get("/api/admin/game/999999", headers=admin).status_code, 404)
+        self.assertEqual(self.client.get("/api/admin/game/999999/scoreboard", headers=admin).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/admin/game/{g['id']}", headers=h).status_code, 401)  # user token isn't the admin password
+
+    def test_admin_disabled_without_password(self):
+        saved = os.environ.pop("ADMIN_PASSWORD")
+        try:
+            r = self.client.get("/api/admin/overview", headers={"Authorization": "Bearer adminpass"})
+            self.assertEqual(r.status_code, 503)
+        finally:
+            os.environ["ADMIN_PASSWORD"] = saved
+
+    def test_is_admin_flag_for_configured_admin_user(self):
+        r = self.client.post("/api/auth/register", json={"name": "Admin", "pin": "1234"})
+        if r.status_code == 400:  # already registered by an earlier run in this DB
+            r = self.client.post("/api/auth/login", json={"name": "admin", "pin": "1234"})
+        self.assertTrue(r.get_json()["is_admin"])
+        h = {"Authorization": f"Bearer {r.get_json()['token']}"}
+        self.assertTrue(self.client.get("/api/auth/me", headers=h).get_json()["is_admin"])
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # 5. FRONTEND — HTML structure and JS integrity
 # ════════════════════════════════════════════════════════════════════════════
@@ -702,6 +1234,287 @@ class TestFrontend(unittest.TestCase):
 
     def test_api_url_configured(self):
         self.assertIn("marriagecalculator-production.up.railway.app", self.js)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 6. FRONTEND LOGIC — the page's own JavaScript, run in V8
+# ════════════════════════════════════════════════════════════════════════════
+# Functions are lifted out of index.html and run with small fakes standing in
+# for the browser (localStorage, timers, apiFetch). Needs `pip install mini-racer`;
+# skipped otherwise.
+
+def _load_page_js():
+    import re
+    with open(os.path.join(os.path.dirname(__file__), "../index.html"), encoding="utf-8") as f:
+        return re.search(r"<script>(.*?)</script>", f.read(), re.S).group(1)
+
+
+def _extract(js, name):
+    """Source of a top-level function (or const) from the page script."""
+    import re
+    one_line = re.search(r"^(?:async )?function %s\(.*\}\s*$" % name, js, re.M)
+    if one_line:
+        return one_line.group(0)
+    const = re.search(r"^const %s\b.*;\s*$" % name, js, re.M)
+    if const:
+        return const.group(0)
+    m = re.search(r"^((?:async )?function %s\(.*?\n\})" % name, js, re.S | re.M)
+    if not m:
+        raise AssertionError(f"function {name} not found in index.html")
+    return m.group(1)
+
+
+class TestFrontendLogic(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from py_mini_racer import MiniRacer  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("mini-racer not installed — skipping frontend logic tests")
+        cls.js = _load_page_js()
+
+    def _ctx(self, names, prelude=""):
+        from py_mini_racer import MiniRacer
+        ctx = MiniRacer()
+        ctx.eval(prelude + "\n" + "\n".join(_extract(self.js, n) for n in names))
+        return ctx
+
+    # ── Scoring: the phone must agree with the server ───────────────────────
+    def _parity_cases(self):
+        import random
+        rnd = random.Random(1234)
+        cases = [
+            # (entries [(status, maal, winner, punished)], better, seen, unseen, bonus, punish)
+            ([("seen", 10, True, False), ("seen", 5, False, False), ("unseen", 0, False, False)], False, 3, 10, 0, 15),
+            ([("duplee", 10, True, False), ("seen", 5, False, True), ("unseen", 7, False, False)], False, 3, 10, 5, 15),
+            ([("seen", 12, True, False), ("duplee", 4, False, True), ("seen", 3, False, False)], True, 3, 10, 0, 15),
+            ([("seen", 9, True, False), ("seen", 2, False, False)], False, 3, 10, 0, 15),
+            ([("duplee", 20, True, False), ("duplee", 8, False, False), ("unseen", 30, False, False),
+              ("seen", 0, False, True), ("seen", 6, False, False), ("seen", 1, False, False)], True, 4, 12, 5, 20),
+            ([("seen", 10, True, False), ("seen", 5, False, True), ("unseen", 0, False, False)], False, 5, 20, 0, 0),
+        ]
+        for _ in range(60):
+            n = rnd.randint(2, 6)
+            winner = rnd.randrange(n)
+            entries = []
+            for i in range(n):
+                status = rnd.choice(["seen", "duplee"] if i == winner else ["seen", "unseen", "duplee"])
+                entries.append((status, rnd.randint(0, 30), i == winner, i != winner and rnd.random() < 0.2))
+            cases.append((entries, rnd.random() < 0.3, rnd.randint(0, 5), rnd.randint(5, 15),
+                          rnd.choice([0, 5]), rnd.choice([0, 15, 20])))
+        return cases
+
+    def test_phone_scoring_matches_server(self):
+        import json as _json
+        from hand_model import compute_points
+        ctx = self._ctx(["_computePointsLocally"])
+        for entries, better, seen, unseen, bonus, punish in self._parity_cases():
+            rows = [{"player_id": i + 1, "status": s, "maal": m, "is_winner": w, "is_punished": p}
+                    for i, (s, m, w, p) in enumerate(entries)]
+            server = [e["points"] for e in compute_points(rows, better_game=better, penalty_seen=seen,
+                      penalty_unseen=unseen, duplee_bonus=bonus, penalty_punish=punish)]
+            phone = ctx.eval(f"_computePointsLocally({_json.dumps(rows)}, {_json.dumps(better)}, "
+                             f"{seen}, {unseen}, {bonus}, {punish}).map(e => e.points)")
+            self.assertEqual(list(phone), server, f"phone and server disagree for {rows}")
+
+    # ── Settlement ──────────────────────────────────────────────────────────
+    def _settle(self, totals, stake):
+        import json as _json
+        ctx = self._ctx(["_computeSettlements"])
+        players = [{"id": pid, "name": f"P{pid}"} for pid in totals]
+        totals_js = _json.dumps({str(k): v for k, v in totals.items()})
+        return _json.loads(ctx.eval(f"JSON.stringify(_computeSettlements({_json.dumps(players)}, {totals_js}, {stake}))"))
+
+    def test_settlement_transfers_balance_everyone(self):
+        for totals, stake in [({1: 120, 2: -45, 3: -75}, 10), ({1: 7, 2: -3, 3: -4}, 0.25),
+                              ({1: 33, 2: 17, 3: -21, 4: -29}, 0.1), ({1: 1, 2: 1, 3: -1, 4: -1, 5: 0}, 0.33)]:
+            transfers = self._settle(totals, stake)
+            net = {f"P{p}": 0.0 for p in totals}
+            for t in transfers:
+                self.assertGreater(t["amount"], 0)
+                net[t["from"]] -= t["amount"]
+                net[t["to"]] += t["amount"]
+            for p, pts in totals.items():
+                self.assertAlmostEqual(net[f"P{p}"], pts * stake, places=6, msg=f"{totals} @ {stake}")
+            self.assertLessEqual(len(transfers), len(totals) - 1)
+            # Only debtors pay, only creditors receive
+            for t in transfers:
+                self.assertLess(totals[int(t["from"][1:])], 0)
+                self.assertGreater(totals[int(t["to"][1:])], 0)
+
+    def test_settlement_nobody_owes_when_even(self):
+        self.assertEqual(self._settle({1: 0, 2: 0, 3: 0}, 1), [])
+
+    # ── Offline outbox ──────────────────────────────────────────────────────
+    _OUTBOX_FNS = ["_loadOutbox", "_saveOutbox", "_myOps", "_pendingOpsFor", "_removeOp", "_isHandOp",
+                   "_newClientId", "_isTransient", "_withPending", "_setBoard", "_applySavedHand",
+                   "_flushOutbox", "_sendOp", "_describeOp", "_undoRosterOp",
+                   "togglePlayerActive", "doRenamePlayer", "_queuePlayerChange", "_applyPendingPlayerChanges"]
+
+    _OUTBOX_FAKES = r"""
+        var store = {};
+        var localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+        var STORAGE_OUTBOX = 'mc-outbox', MIN_PLAYERS = 2, MAX_PLAYERS = 6;
+        var currentUser = { id: 7 }, _adminMode = false;
+        var _flushing = false, _retryTimer = null, _retryDelay = 0, _inFlightOpId = null;
+        var timers = [], errors = [], calls = [], responses = [];
+        function setTimeout(fn, ms) { timers.push(ms); return 1; }
+        function clearTimeout() {}
+        function _renderSyncStatus() {} function _rerenderCurrentGame() {}
+        function renderPlayerRoster() {} function renderScoreboard() {}
+        function _canEditGame() { return true; }
+        function showError(id, m) { errors.push(m); } function alert(m) { errors.push(m); }
+        function _showSyncError(m) { errors.push(m); }
+        async function apiFetch(url, opts) {
+          calls.push((opts && opts.method || 'GET') + ' ' + url + (opts && opts.body ? ' ' + opts.body : ''));
+          if (!responses.length) { const e = new Error('no scripted response'); throw e; }  // looks like a network error
+          const r = responses.shift();
+          if (r.fail) { const e = new Error(r.msg || 'failed'); if (r.status) e.status = r.status; throw e; }
+          return r.body;
+        }
+        var crypto = { randomUUID: (() => { let n = 0; return () => 'uuid' + (++n); })() }, window = { crypto };
+        var currentGame = { id: 1, _serverBoard: { hands: [], totals: {} }, _lastBoard: { hands: [], totals: {} },
+          players: [{ id: 1, name: 'Ram', is_active: true }, { id: 2, name: 'Shyam', is_active: true },
+                    { id: 3, name: 'Hari', is_active: false }] };
+    """
+
+    def _outbox(self):
+        ctx = self._ctx(self._OUTBOX_FNS, self._OUTBOX_FAKES)
+        ctx.eval("var _outbox = _loadOutbox();")
+        return ctx
+
+    def _q(self, ctx, js):
+        import json as _json
+        return _json.loads(ctx.eval(f"JSON.stringify({js})"))
+
+    def _flush(self, ctx):
+        ctx.eval("_flushOutbox()").get()
+
+    def _add_hand_op(self, ctx, op_id, points=(5, -5)):
+        ctx.eval(f"""_outbox.push({{ id: '{op_id}', userId: 7, gameId: 1, kind: 'add', handNumber: 1,
+            payload: {{ better_game: false, entries: [] }}, betterGame: false,
+            entries: [{{ player_id: 1, points: {points[0]} }}, {{ player_id: 2, points: {points[1]} }}] }}); _saveOutbox();""")
+
+    def test_network_error_keeps_hand_and_backs_off(self):
+        ctx = self._outbox()
+        self._add_hand_op(ctx, "h1")
+        ctx.eval("responses = [{ fail: true }]")
+        self._flush(ctx)
+        ctx.eval("responses = [{ fail: true, status: 503 }]")
+        self._flush(ctx)
+        self.assertEqual(self._q(ctx, "_myOps().map(o => o.id)"), ["h1"])
+        self.assertEqual(self._q(ctx, "timers"), [2000, 4000])
+        self.assertEqual(self._q(ctx, "errors"), [])
+        self.assertEqual(len(self._q(ctx, "JSON.parse(store['mc-outbox'])")), 1)  # still on the device
+
+    def test_hands_sent_in_order_with_client_id(self):
+        ctx = self._outbox()
+        self._add_hand_op(ctx, "h1"); self._add_hand_op(ctx, "h2")
+        # Both saves succeed; the follow-up scoreboard refresh then fails (no scripted reply)
+        ctx.eval("""responses = [{ body: { id: 101, hand_number: 1, entries: [{ player_id: 1, points: 5 }] } },
+                                 { body: { id: 102, hand_number: 2, entries: [{ player_id: 1, points: -2 }] } }]""")
+        self._flush(ctx)
+        calls = self._q(ctx, "calls")
+        self.assertIn('"client_id":"h1"', calls[0])
+        self.assertIn('"client_id":"h2"', calls[1])
+        self.assertEqual(self._q(ctx, "_myOps().length"), 0)
+        # The server's replies were folded in, so the saved hands still show without the refresh
+        self.assertEqual(self._q(ctx, "currentGame._serverBoard.hands.map(h => h.client_id)"), ["h1", "h2"])
+        self.assertEqual(self._q(ctx, "currentGame._serverBoard.totals"), {"1": 3})
+
+    def test_rejected_hand_is_dropped_with_message(self):
+        ctx = self._outbox()
+        self._add_hand_op(ctx, "h1")
+        ctx.eval("responses = [{ fail: true, status: 400, msg: 'This game has ended.' }]")
+        self._flush(ctx)
+        self.assertEqual(self._q(ctx, "_myOps().length"), 0)
+        self.assertEqual(self._q(ctx, "errors"), ["Hand 1 wasn't saved: This game has ended."])
+
+    def test_expired_login_keeps_hand(self):
+        ctx = self._outbox()
+        self._add_hand_op(ctx, "h1")
+        ctx.eval("responses = [{ fail: true, status: 401 }]")
+        self._flush(ctx)
+        self.assertEqual(self._q(ctx, "_myOps().map(o => o.id)"), ["h1"])
+        self.assertEqual(self._q(ctx, "timers"), [])  # waits for sign-in rather than retrying
+        self.assertIn("Sign in again", self._q(ctx, "errors")[0])
+
+    def test_lost_reply_is_detected_from_scoreboard(self):
+        ctx = self._outbox()
+        self._add_hand_op(ctx, "h1")
+        ctx.eval("_setBoard({ hands: [{ id: 9, hand_number: 1, client_id: 'h1', entries: [] }], totals: {} })")
+        self.assertEqual(self._q(ctx, "_myOps().length"), 0)
+        self.assertEqual(self._q(ctx, "calls"), [])  # never resent
+
+    def test_outbox_survives_reload(self):
+        ctx = self._outbox()
+        self._add_hand_op(ctx, "h1")
+        ctx.eval("_outbox = []; _outbox = _loadOutbox();")  # what a page reload does
+        self.assertEqual(self._q(ctx, "_myOps().map(o => o.id)"), ["h1"])
+
+    def test_pending_hands_merged_into_scoreboard(self):
+        ctx = self._outbox()
+        ctx.eval("""
+          _outbox.push({ id: 'e1', userId: 7, gameId: 1, kind: 'edit', handId: 11, handNumber: 1, betterGame: false,
+                         entries: [{ player_id: 1, points: 4 }, { player_id: 2, points: -4 }] });
+          _outbox.push({ id: 'a1', userId: 7, gameId: 1, kind: 'add', betterGame: false,
+                         entries: [{ player_id: 1, points: -6 }, { player_id: 2, points: 6 }] });
+          _outbox.push({ id: 'x1', userId: 99, gameId: 1, kind: 'add', entries: [{ player_id: 1, points: 100 }] });
+          _outbox.push({ id: 'r1', userId: 7, gameId: 1, kind: 'player-active', playerId: 3, value: true });
+          var merged = _withPending(1, { hands: [{ id: 11, hand_number: 1, entries:
+              [{ player_id: 1, points: 10 }, { player_id: 2, points: -10 }] }], totals: { 1: 10, 2: -10 } });
+        """)
+        self.assertEqual(self._q(ctx, "merged.hands.map(h => [h.hand_number, !!h._pending])"), [[1, True], [2, True]])
+        self.assertEqual(self._q(ctx, "merged.totals"), {"1": -2, "2": 2})  # edit replaced hand 1; other user + roster ops ignored
+
+    def test_switching_a_player_is_queued_and_coalesced(self):
+        ctx = self._outbox()
+        ctx.eval("responses = []")                 # offline: every send fails like a network error
+        ctx.eval("togglePlayerActive(3, false)")   # Hari on
+        self._flush(ctx)
+        ctx.eval("togglePlayerActive(3, true)")    # ...and off again before it synced
+        self._flush(ctx)
+        self.assertEqual(self._q(ctx, "currentGame.players[2].is_active"), False)
+        self.assertEqual(self._q(ctx, "_myOps().map(o => [o.kind, o.playerId, o.value])"), [["player-active", 3, False]])
+
+    def test_switch_respects_player_limits(self):
+        ctx = self._outbox()
+        ctx.eval("currentGame.players[1].is_active = false")  # only Ram active... plus nobody else
+        ctx.eval("currentGame.players[2].is_active = true")   # Ram + Hari active = 2
+        ctx.eval("togglePlayerActive(1, true)")               # would leave 1 active
+        self.assertEqual(self._q(ctx, "currentGame.players[0].is_active"), True)
+        self.assertEqual(self._q(ctx, "_myOps().length"), 0)
+        self.assertEqual(len(self._q(ctx, "errors")), 1)
+
+    def test_rejected_rename_is_undone(self):
+        ctx = self._outbox()
+        ctx.eval("responses = []")                 # first attempt: no connection
+        ctx.eval("doRenamePlayer(2, 'Shyamu')")
+        self.assertEqual(self._q(ctx, "currentGame.players[1].name"), "Shyamu")  # shown immediately
+        ctx.eval("responses = [{ fail: true, status: 400, msg: 'Name taken' }]")
+        self._flush(ctx)
+        self.assertEqual(self._q(ctx, "currentGame.players[1].name"), "Shyam")
+        self.assertEqual(self._q(ctx, "errors"), ["Renaming Shyam to Shyamu wasn't saved: Name taken"])
+
+    def test_rename_to_existing_name_is_refused_locally(self):
+        ctx = self._outbox()
+        ctx.eval("doRenamePlayer(2, 'ram')")
+        self.assertEqual(self._q(ctx, "currentGame.players[1].name"), "Shyam")
+        self.assertEqual(self._q(ctx, "_myOps().length"), 0)
+
+    def test_waiting_roster_changes_reapplied_on_reload(self):
+        ctx = self._outbox()
+        ctx.eval("""
+          _outbox.push({ id: 'r1', userId: 7, gameId: 1, kind: 'player-active', playerId: 3, value: true });
+          _outbox.push({ id: 'r2', userId: 7, gameId: 1, kind: 'player-rename', playerId: 2, value: 'Shyamu' });
+          var fresh = { id: 1, players: [{ id: 1, name: 'Ram', is_active: true },
+                                         { id: 2, name: 'Shyam', is_active: true },
+                                         { id: 3, name: 'Hari', is_active: false }] };
+          _applyPendingPlayerChanges(fresh);
+        """)
+        self.assertEqual(self._q(ctx, "fresh.players.map(p => [p.name, p.is_active])"),
+                         [["Ram", True], ["Shyamu", True], ["Hari", True]])
 
 
 # ════════════════════════════════════════════════════════════════════════════

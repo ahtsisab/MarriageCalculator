@@ -182,13 +182,6 @@ def insert_returning(cur, sql_pg: str, sql_sqlite: str, params: tuple) -> dict:
     return dict(cur.fetchone())
 
 
-def where_in(column: str, values: list):
-    if DB_BACKEND == "postgres":
-        return f"{column} = ANY(%s)", (values,)
-    ph = ",".join(["%s"] * len(values))
-    return f"{column} IN ({ph})", tuple(values)
-
-
 # ── Schema ────────────────────────────────────────────────────────────────────
 
 _SCHEMA_PG = [

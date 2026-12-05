@@ -484,18 +484,26 @@ All endpoints are under `/api`, take and return JSON, and (except register/login
 ```bash
 cd backend
 pip install -r requirements.txt
-python tests.py            # or: python -m unittest tests
+pip install mini-racer coverage   # optional: frontend logic tests + coverage report
+python tests.py                   # or: python -m unittest tests
+
+# coverage (from the repo root)
+python -m coverage run --branch --source=backend --omit=backend/tests.py -m unittest backend.tests
+python -m coverage report -m
 ```
 
-The suite uses a fresh temporary SQLite database and covers:
+The suite uses a fresh temporary SQLite database. Backend coverage is about 91%; most of the rest is Postgres-only code (the connection pool, database creation) that needs a real Postgres to exercise.
 
-1. **Database** — schema creation, migration rules, transaction rollback.
-2. **Scoring** — `compute_points` cases.
-3. **Game model** — player limits, unique names, settings, end/resume.
-4. **Routes** — auth, permissions (owner / admin / member), atomic hand edits, duplee-bonus regression, entry validation, rate limiting, startup checks, that `/` serves only `index.html`.
-5. **Frontend integrity** — JS syntax, required DOM ids, no duplicate ids, every inline handler refers to a defined function.
+| Class | Covers |
+|---|---|
+| `TestDatabase` | Schema creation, migration rules, `db()` rollback. |
+| `TestScoring` | `compute_points`: statuses, Better Game, the **penalty**, the README's worked examples, player-count limits. |
+| `TestGameModel`, `TestModelEdgeCases` | Player limits and names, end/resume, duplicate-save race, permission fallbacks. |
+| `TestRoutes`, `TestRoutesCoverage` | Every endpoint: tampered/expired tokens, strangers and members denied, owner/admin/member rights, players, settings, PIN change, game list/delete/leave/join, input validation, atomic hand edits, retried saves (`client_id`), rate limiting, admin panel, startup checks. |
+| `TestFrontend` | `index.html` structure: JS syntax, required DOM ids, no duplicate ids, inline handlers defined. |
+| `TestFrontendLogic` | The page's own JavaScript run in V8: **phone scoring matches the server** (66 cases incl. randomized), settlement transfers balance, and the offline outbox (retries, rejections, expired login, lost replies, reloads, roster changes). |
 
-The route tests are skipped if Flask isn't installed. The JS syntax test needs `node` (or `pip install mini-racer`) and is skipped otherwise.
+Skipped automatically when their dependency is missing: route tests without Flask, `TestFrontendLogic` without `mini-racer`, the JS syntax test without `node` or `mini-racer`.
 
 ---
 

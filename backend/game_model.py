@@ -140,7 +140,7 @@ def list_games(user_id: int | None = None) -> list[dict]:
                 LEFT JOIN hands h ON h.game_id = g.id
                 WHERE g.user_id = %s OR gm.user_id = %s
                 GROUP BY g.id
-                ORDER BY g.created_at DESC
+                ORDER BY g.created_at DESC, g.id DESC   -- id breaks same-second ties
             """, (user_id, user_id, user_id, user_id))
         else:
             cur.execute("""
@@ -149,7 +149,7 @@ def list_games(user_id: int | None = None) -> list[dict]:
                 FROM games g
                 LEFT JOIN hands h ON h.game_id = g.id
                 GROUP BY g.id
-                ORDER BY g.created_at DESC
+                ORDER BY g.created_at DESC, g.id DESC   -- id breaks same-second ties
             """)
         rows = cur.fetchall()
 

@@ -638,7 +638,7 @@ def route_admin_overview():
         LEFT JOIN games g ON g.user_id = u.id
         LEFT JOIN hands h ON h.game_id = g.id
         GROUP BY u.id
-        ORDER BY u.created_at DESC
+        ORDER BY u.created_at DESC, u.id DESC
     """)
         users = [dict(r) for r in cur.fetchall()]
 
@@ -650,7 +650,7 @@ def route_admin_overview():
         LEFT JOIN hands h  ON h.game_id  = g.id
         LEFT JOIN game_members gm ON gm.game_id = g.id
         GROUP BY g.id
-        ORDER BY g.created_at DESC
+        ORDER BY g.created_at DESC, g.id DESC
     """)
         games = [dict(r) for r in cur.fetchall()]
 

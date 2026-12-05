@@ -436,6 +436,9 @@ label {
 .maal-input { width: 58px !important; text-align: right; font-family: 'DM Mono', monospace; font-size: 14px; padding: 5px 7px !important; }
 
 /* ── Pending-sync status line ── */
+/* Author display rules (e.g. display:flex) beat the browser's built-in [hidden] style,
+   so make the hidden attribute always win. */
+[hidden] { display: none !important; }
 .sync-status {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   margin: -4px 0 12px; padding: 8px 12px; border-radius: 8px;
@@ -2325,7 +2328,7 @@ function _renderSyncStatus() {
   const ops = currentGame && !_adminMode ? _pendingOpsFor(currentGame.id) : [];
   const n = ops.length;
   el.hidden = n === 0;
-  if (!n) return;
+  if (!n) { el.innerHTML = ''; return; }
   const nh = ops.filter(_isHandOp).length, nr = n - nh;
   const hands = [nh && `${nh} hand${nh !== 1 ? 's' : ''}`, nr && `${nr} player change${nr !== 1 ? 's' : ''}`]
     .filter(Boolean).join(' and ');
