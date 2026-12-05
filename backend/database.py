@@ -141,7 +141,8 @@ _SCHEMA_PG = [
         allow_better_game  BOOLEAN DEFAULT FALSE,
         penalty_seen       INTEGER DEFAULT 3,
         penalty_unseen     INTEGER DEFAULT 10,
-        duplee_bonus       INTEGER DEFAULT 0
+        duplee_bonus       INTEGER DEFAULT 0,
+        penalty_punish     INTEGER DEFAULT 15
     )""",
     """CREATE TABLE IF NOT EXISTS players (
         id        SERIAL PRIMARY KEY,
@@ -167,12 +168,14 @@ _SCHEMA_PG = [
         maal      INTEGER NOT NULL DEFAULT 0,
         points    INTEGER NOT NULL DEFAULT 0,
         is_winner BOOLEAN NOT NULL DEFAULT FALSE,
+        is_punished BOOLEAN NOT NULL DEFAULT FALSE,
         UNIQUE(hand_id, player_id)
     )""",
     """CREATE TABLE IF NOT EXISTS game_members (
         game_id    INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
         user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         joined_at  TIMESTAMPTZ DEFAULT NOW(),
+        is_admin   BOOLEAN NOT NULL DEFAULT FALSE,
         PRIMARY KEY (game_id, user_id)
     )""",
     # Indexes for common query patterns
@@ -204,7 +207,8 @@ _SCHEMA_SQLITE = [
         allow_better_game  INTEGER DEFAULT 0,
         penalty_seen       INTEGER DEFAULT 3,
         penalty_unseen     INTEGER DEFAULT 10,
-        duplee_bonus       INTEGER DEFAULT 0
+        duplee_bonus       INTEGER DEFAULT 0,
+        penalty_punish     INTEGER DEFAULT 15
     )""",
     """CREATE TABLE IF NOT EXISTS players (
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -230,12 +234,14 @@ _SCHEMA_SQLITE = [
         maal      INTEGER NOT NULL DEFAULT 0,
         points    INTEGER NOT NULL DEFAULT 0,
         is_winner INTEGER NOT NULL DEFAULT 0,
+        is_punished INTEGER NOT NULL DEFAULT 0,
         UNIQUE(hand_id, player_id)
     )""",
     """CREATE TABLE IF NOT EXISTS game_members (
         game_id   INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
         user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         joined_at TEXT DEFAULT (datetime('now')),
+        is_admin  INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (game_id, user_id)
     )""",
     # Indexes for common query patterns
@@ -262,6 +268,10 @@ _MIGRATIONS_PG = [
     "ALTER TABLE games ADD COLUMN IF NOT EXISTS allow_better_game BOOLEAN DEFAULT FALSE",
     "ALTER TABLE games ADD COLUMN IF NOT EXISTS penalty_seen INTEGER DEFAULT 3",
     "ALTER TABLE games ADD COLUMN IF NOT EXISTS penalty_unseen INTEGER DEFAULT 10",
+    "ALTER TABLE games ADD COLUMN IF NOT EXISTS duplee_bonus INTEGER DEFAULT 0",
+    "ALTER TABLE games ADD COLUMN IF NOT EXISTS penalty_punish INTEGER DEFAULT 15",
+    "ALTER TABLE hand_entries ADD COLUMN IF NOT EXISTS is_punished BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE game_members ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE",
     "UPDATE games SET allow_better_game = FALSE WHERE allow_better_game IS NULL",
     "UPDATE games SET penalty_seen = 3 WHERE penalty_seen IS NULL",
     "UPDATE games SET penalty_unseen = 10 WHERE penalty_unseen IS NULL",
@@ -287,6 +297,10 @@ _MIGRATIONS_SQLITE = [
     "ALTER TABLE games ADD COLUMN allow_better_game INTEGER DEFAULT 0",
     "ALTER TABLE games ADD COLUMN penalty_seen INTEGER DEFAULT 3",
     "ALTER TABLE games ADD COLUMN penalty_unseen INTEGER DEFAULT 10",
+    "ALTER TABLE games ADD COLUMN duplee_bonus INTEGER DEFAULT 0",
+    "ALTER TABLE games ADD COLUMN penalty_punish INTEGER DEFAULT 15",
+    "ALTER TABLE hand_entries ADD COLUMN is_punished INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE game_members ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
     "UPDATE games SET allow_better_game = 0 WHERE allow_better_game IS NULL",
     "UPDATE games SET penalty_seen = 3 WHERE penalty_seen IS NULL",
     "UPDATE games SET penalty_unseen = 10 WHERE penalty_unseen IS NULL",

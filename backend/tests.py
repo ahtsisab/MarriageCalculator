@@ -162,11 +162,11 @@ class TestGameModel(unittest.TestCase):
             from user_model import login
             return login(name, "1234")
 
-    def test_create_game_requires_3_to_6_players(self):
+    def test_create_game_requires_2_to_6_players(self):
         from game_model import create_game
         u = self._register_user("gm_user1")
         with self.assertRaises(ValueError):
-            create_game("Bad", ["A", "B"], user_id=u["id"])
+            create_game("Bad", ["A"], user_id=u["id"])
         with self.assertRaises(ValueError):
             create_game("Bad", ["A","B","C","D","E","F","G"], user_id=u["id"])
 
@@ -190,10 +190,10 @@ class TestGameModel(unittest.TestCase):
         with self.assertRaises(ValueError):
             add_player(g["id"], "G")
 
-    def test_cannot_deactivate_below_3(self):
+    def test_cannot_deactivate_below_2(self):
         from game_model import create_game, set_player_active
         u = self._register_user("gm_user5")
-        g = create_game("G", ["A","B","C"], user_id=u["id"])
+        g = create_game("G", ["A","B"], user_id=u["id"])
         with self.assertRaises(ValueError):
             set_player_active(g["players"][0]["id"], False)
 
@@ -294,6 +294,38 @@ class TestRoutes(unittest.TestCase):
         self.assertEqual(fetched["currency"], "NPR")
         self.assertTrue(fetched["allow_better_game"])
         self.assertEqual(fetched["penalty_seen"], 4)
+
+    def test_member_admin_permissions(self):
+        g = self._create_game()
+        gid = g["id"]
+        code = self.client.post(f"/api/games/{gid}/share", headers=self.headers).get_json()["join_code"]
+        r = self.client.post("/api/auth/register", json={"name": "adminmember", "pin": "1111"})
+        member = r.get_json()
+        mh = {"Authorization": f"Bearer {member['token']}"}
+        self.client.post("/api/games/join", json={"code": code}, headers=mh)
+        hand = {"better_game": False, "entries": [
+            {"player_id": g["players"][0]["id"], "status": "seen", "maal": 10, "is_winner": True},
+            {"player_id": g["players"][1]["id"], "status": "seen", "maal": 5, "is_winner": False},
+            {"player_id": g["players"][2]["id"], "status": "seen", "maal": 0, "is_winner": False},
+        ]}
+        # Plain member cannot edit
+        self.assertEqual(self.client.post(f"/api/games/{gid}/hands", json=hand, headers=mh).status_code, 403)
+        self.assertFalse(self.client.get(f"/api/games/{gid}", headers=mh).get_json()["can_edit"])
+        # Only the owner can grant admin
+        url = f"/api/games/{gid}/members/{member['id']}/admin"
+        self.assertEqual(self.client.put(url, json={"is_admin": True}, headers=mh).status_code, 403)
+        self.assertEqual(self.client.put(url, json={"is_admin": True}, headers=self.headers).status_code, 200)
+        # Admin can add hands, end and resume
+        self.assertTrue(self.client.get(f"/api/games/{gid}", headers=mh).get_json()["can_edit"])
+        self.assertEqual(self.client.post(f"/api/games/{gid}/hands", json=hand, headers=mh).status_code, 201)
+        self.assertEqual(self.client.post(f"/api/games/{gid}/end", headers=mh).status_code, 200)
+        self.assertEqual(self.client.post(f"/api/games/{gid}/resume", headers=mh).status_code, 200)
+        # ...but not change settings or delete the game
+        self.assertEqual(self.client.patch(f"/api/games/{gid}/settings", json={"stake_per_point": 1}, headers=mh).status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/games/{gid}", headers=mh).status_code, 403)
+        # Revoking works
+        self.client.put(url, json={"is_admin": False}, headers=self.headers)
+        self.assertEqual(self.client.post(f"/api/games/{gid}/hands", json=hand, headers=mh).status_code, 403)
 
     def test_ended_game_rejects_new_hands(self):
         g = self._create_game()

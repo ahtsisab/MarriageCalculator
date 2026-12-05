@@ -9,7 +9,7 @@ from flask import Blueprint, request, jsonify, g
 from game_model import (create_game, list_games, get_game, get_scoreboard,
                          add_player, set_player_active, delete_game, end_game, resume_game,
                          get_or_create_join_code, join_game_by_code,
-                         get_game_members, user_can_access,
+                         get_game_members, user_can_access, user_can_edit, set_member_admin,
                          rename_player, delete_player, update_game_settings)
 from hand_model import finalize_hand, get_hand
 from user_model import register, login, change_pin
@@ -81,6 +81,11 @@ def _check_access(game):
 def _require_owner(game):
     if game.get("user_id") and game["user_id"] != _uid():
         return _err("Only the owner can modify this game.", 403)
+
+
+def _require_editor(game):
+    if game.get("user_id") and not user_can_edit(game, _uid()):
+        return _err("Only the owner or a game admin can do this.", 403)
 
 
 def _get_player_game(player_id: int):
@@ -169,20 +174,22 @@ def route_create_game():
     penalty_seen      = int(data.get("penalty_seen", 3))
     penalty_unseen    = int(data.get("penalty_unseen", 10))
     duplee_bonus      = int(data.get("duplee_bonus", 0))
+    penalty_punish    = int(data.get("penalty_punish", 15))
     if not name:
         return _err("Game name is required.")
     if not isinstance(players, list) or not all(isinstance(p, str) for p in players):
         return _err("players must be a list of strings.")
     if stake <= 0:
         return _err("stake_per_point must be greater than 0.")
-    if penalty_seen < 0 or penalty_unseen < 0:
+    if penalty_seen < 0 or penalty_unseen < 0 or penalty_punish < 0:
         return _err("Penalties must be non-negative.")
     if duplee_bonus < 0:
         return _err("Duplee bonus must be non-negative.")
     try:
         game = create_game(name, players, user_id=_uid(), stake_per_point=stake, currency=currency,
                            allow_better_game=allow_better_game, penalty_seen=penalty_seen,
-                           penalty_unseen=penalty_unseen, duplee_bonus=duplee_bonus)
+                           penalty_unseen=penalty_unseen, duplee_bonus=duplee_bonus,
+                           penalty_punish=penalty_punish)
     except ValueError as exc:
         return _err(str(exc))
     return jsonify(game), 201
@@ -195,6 +202,7 @@ def route_get_game(game_id):
     if not game: return _err("Game not found.", 404)
     if (e := _check_access(game)): return e
     game["is_owner"] = (game.get("user_id") == _uid())
+    game["can_edit"] = user_can_edit(game, _uid())
     return jsonify(game)
 
 
@@ -266,7 +274,24 @@ def route_join_game():
     except ValueError as exc:
         return _err(str(exc))
     game["is_owner"] = False
+    game["can_edit"] = user_can_edit(game, _uid())
     return jsonify(game)
+
+
+@api.put("/games/<int:game_id>/members/<int:user_id>/admin")
+def route_set_member_admin(game_id, user_id):
+    if (e := _require_auth()): return e
+    game = get_game(game_id)
+    if not game: return _err("Game not found.", 404)
+    if (e := _require_owner(game)): return e
+    data = request.get_json(force=True)
+    if "is_admin" not in data:
+        return _err("is_admin field is required.")
+    try:
+        set_member_admin(game_id, user_id, bool(data["is_admin"]))
+    except ValueError as exc:
+        return _err(str(exc))
+    return jsonify({"user_id": user_id, "is_admin": bool(data["is_admin"])})
 
 
 @api.get("/games/<int:game_id>/members")
@@ -284,11 +309,13 @@ def route_player_suggestions():
     conn = get_connection()
     cur  = conn.cursor()
     cur.execute("""
-        SELECT DISTINCT p.name
+        SELECT p.name
         FROM players p
         JOIN games g ON g.id = p.game_id
         WHERE g.user_id = %s
-        ORDER BY p.name
+        GROUP BY p.name
+        ORDER BY COUNT(*) DESC, p.name
+        LIMIT 10
     """, (_uid(),))
     names = [r["name"] for r in cur.fetchall()]
     cur.close(); conn.close()
@@ -302,7 +329,7 @@ def route_add_player(game_id):
     if (e := _require_auth()): return e
     game = get_game(game_id)
     if not game: return _err("Game not found.", 404)
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     data = request.get_json(force=True)
     name = (data.get("name") or "").strip()
     if not name: return _err("Player name is required.")
@@ -318,7 +345,7 @@ def route_set_player_active(player_id):
     if (e := _require_auth()): return e
     game, err = _get_player_game(player_id)
     if err: return err
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     data = request.get_json(force=True)
     if "is_active" not in data:
         return _err("is_active field is required.")
@@ -334,7 +361,7 @@ def route_rename_player(player_id):
     if (e := _require_auth()): return e
     game, err = _get_player_game(player_id)
     if err: return err
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     name = (request.get_json(force=True).get("name") or "").strip()
     if not name: return _err("Name is required.")
     try:
@@ -349,7 +376,7 @@ def route_delete_player(player_id):
     if (e := _require_auth()): return e
     game, err = _get_player_game(player_id)
     if err: return err
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     try:
         delete_player(player_id)
     except ValueError as exc:
@@ -379,7 +406,7 @@ def route_resume_game(game_id):
     if (e := _require_auth()): return e
     game = get_game(game_id)
     if not game: return _err("Game not found.", 404)
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     if game.get("is_active", True):
         return _err("Game is already active.", 400)
     resume_game(game_id)
@@ -391,7 +418,7 @@ def route_end_game(game_id):
     if (e := _require_auth()): return e
     game = get_game(game_id)
     if not game: return _err("Game not found.", 404)
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     if not game.get("is_active", True):
         return _err("Game is already ended.", 400)
     end_game(game_id)
@@ -405,7 +432,7 @@ def route_finalize_hand(game_id):
     if (e := _require_auth()): return e
     game = get_game(game_id)
     if not game: return _err("Game not found.", 404)
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     if not game.get("is_active", True):
         return _err("This game has ended. No more hands can be added.", 400)
 
@@ -429,7 +456,8 @@ def route_finalize_hand(game_id):
         hand = finalize_hand(game_id, raw_entries, better_game=better_game,
                             penalty_seen=game.get("penalty_seen", 3),
                             penalty_unseen=game.get("penalty_unseen", 10),
-                            duplee_bonus=game.get("duplee_bonus", 0))
+                            duplee_bonus=game.get("duplee_bonus", 0),
+                            penalty_punish=game.get("penalty_punish", 15))
     except ValueError as exc:
         return _err(str(exc))
     return jsonify(hand), 201
@@ -450,7 +478,7 @@ def route_delete_hand(hand_id):
     if not hand: return _err("Hand not found.", 404)
     game = get_game(hand["game_id"])
     if not game: return _err("Game not found.", 404)
-    if (e := _require_owner(game)): return e
+    if (e := _require_editor(game)): return e
     # Only allow deleting the last hand
     conn = get_connection()
     cur  = conn.cursor()

@@ -40,9 +40,10 @@ def _unique_join_code(cur) -> str:
 def create_game(name: str, player_names: list[str], user_id: int | None = None,
                 stake_per_point: float = 0.25, currency: str = "USD",
                 allow_better_game: bool = False, penalty_seen: int = 3,
-                penalty_unseen: int = 10, duplee_bonus: int = 0) -> dict:
-    if not 3 <= len(player_names) <= 6:
-        raise ValueError("A game must start with between 3 and 6 players.")
+                penalty_unseen: int = 10, duplee_bonus: int = 0,
+                penalty_punish: int = 15) -> dict:
+    if not 2 <= len(player_names) <= 6:
+        raise ValueError("A game must start with between 2 and 6 players.")
     seen = set()
     for n in player_names:
         key = n.strip().lower()
@@ -56,9 +57,9 @@ def create_game(name: str, player_names: list[str], user_id: int | None = None,
     join_code = _unique_join_code(cur)
     game = insert_returning(
         cur, conn,
-        sql_pg="INSERT INTO games (name, user_id, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus, join_code) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, name, created_at, user_id, join_code, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus",
-        sql_sqlite="INSERT INTO games (name, user_id, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus, join_code) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        params=(name, user_id, stake_per_point, currency, _bool_val(allow_better_game), penalty_seen, penalty_unseen, duplee_bonus, join_code),
+        sql_pg="INSERT INTO games (name, user_id, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus, penalty_punish, join_code) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id, name, created_at, user_id, join_code, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus, penalty_punish",
+        sql_sqlite="INSERT INTO games (name, user_id, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus, penalty_punish, join_code) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        params=(name, user_id, stake_per_point, currency, _bool_val(allow_better_game), penalty_seen, penalty_unseen, duplee_bonus, penalty_punish, join_code),
     )
     game["players"]  = []
     game["is_owner"] = True
@@ -162,7 +163,7 @@ def get_game(game_id: int) -> dict | None:
     cur  = conn.cursor()
 
     cur.execute(
-        "SELECT id, name, created_at, is_active, user_id, join_code, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus FROM games WHERE id = %s",
+        "SELECT id, name, created_at, is_active, user_id, join_code, stake_per_point, currency, allow_better_game, penalty_seen, penalty_unseen, duplee_bonus, penalty_punish FROM games WHERE id = %s",
         (game_id,),
     )
     row = cur.fetchone()
@@ -175,7 +176,9 @@ def get_game(game_id: int) -> dict | None:
     game["allow_better_game"] = bool(game.get("allow_better_game", False))
     game["penalty_seen"]      = int(game.get("penalty_seen", 3))
     game["penalty_unseen"]    = int(game.get("penalty_unseen", 10))
-    game["duplee_bonus"]      = int(game.get("duplee_bonus", 0))
+    game["duplee_bonus"]      = int(game.get("duplee_bonus") or 0)
+    pp = game.get("penalty_punish")
+    game["penalty_punish"]    = 15 if pp is None else int(pp)
 
     cur.execute(
         "SELECT id, name, position, is_active FROM players WHERE game_id = %s ORDER BY position",
@@ -195,7 +198,7 @@ def get_scoreboard(game_id: int) -> dict:
     # Single query: join hands → hand_entries → players, ordered for easy grouping
     cur.execute("""
         SELECT h.id AS hand_id, h.hand_number, h.better_game, h.played_at,
-               he.player_id, he.status, he.maal, he.points, he.is_winner,
+               he.player_id, he.status, he.maal, he.points, he.is_winner, he.is_punished,
                p.name AS player_name, p.position
         FROM hands h
         LEFT JOIN hand_entries he ON he.hand_id = h.id
@@ -231,6 +234,7 @@ def get_scoreboard(game_id: int) -> dict:
                 "maal":        r["maal"],
                 "points":      r["points"],
                 "is_winner":   bool(r["is_winner"]),
+                "is_punished": bool(r["is_punished"]),
             }
             hands_map[hid]["entries"].append(entry)
             totals[r["player_id"]] += r["points"]
@@ -294,15 +298,51 @@ def get_game_members(game_id: int) -> list[dict]:
     conn = get_connection()
     cur  = conn.cursor()
     cur.execute("""
-        SELECT u.id, u.name, gm.joined_at
+        SELECT u.id, u.name, gm.joined_at, gm.is_admin
         FROM game_members gm
         JOIN users u ON u.id = gm.user_id
         WHERE gm.game_id = %s
         ORDER BY gm.joined_at
     """, (game_id,))
     members = [dict(r) for r in cur.fetchall()]
+    for m in members:
+        m["is_admin"] = bool(m["is_admin"])
     cur.close(); conn.close()
     return members
+
+
+def set_member_admin(game_id: int, user_id: int, is_admin: bool) -> None:
+    """Grant or revoke admin (hand/roster editing) rights for a joined member."""
+    conn = get_connection()
+    cur  = conn.cursor()
+    cur.execute(
+        "SELECT 1 FROM game_members WHERE game_id = %s AND user_id = %s",
+        (game_id, user_id),
+    )
+    if not cur.fetchone():
+        cur.close(); conn.close()
+        raise ValueError("That user is not a member of this game.")
+    cur.execute(
+        "UPDATE game_members SET is_admin = %s WHERE game_id = %s AND user_id = %s",
+        (_bool_val(is_admin), game_id, user_id),
+    )
+    conn.commit()
+    cur.close(); conn.close()
+
+
+def user_can_edit(game: dict, user_id: int) -> bool:
+    """True if user owns the game or is a member with admin rights."""
+    if game.get("user_id") == user_id:
+        return True
+    conn = get_connection()
+    cur  = conn.cursor()
+    cur.execute(
+        "SELECT is_admin FROM game_members WHERE game_id = %s AND user_id = %s",
+        (game["id"], user_id),
+    )
+    row = cur.fetchone()
+    cur.close(); conn.close()
+    return bool(row and row["is_admin"])
 
 
 def user_can_access(game: dict, user_id: int) -> bool:
@@ -407,9 +447,9 @@ def set_player_active(player_id: int, is_active: bool) -> dict:
             "SELECT COUNT(*) AS cnt FROM players WHERE game_id = %s AND is_active = %s AND id != %s",
             (game_id, _bool_val(True), player_id),
         )
-        if cur.fetchone()["cnt"] < 3:
+        if cur.fetchone()["cnt"] < 2:
             cur.close(); conn.close()
-            raise ValueError("Cannot deactivate: at least 3 active players required.")
+            raise ValueError("Cannot deactivate: at least 2 active players required.")
     else:
         cur.execute(
             "SELECT COUNT(*) AS cnt FROM players WHERE game_id = %s AND is_active = %s",
@@ -450,9 +490,9 @@ def delete_player(player_id: int) -> None:
         "SELECT COUNT(*) AS cnt FROM players WHERE game_id = %s AND id != %s",
         (game_id, player_id),
     )
-    if cur.fetchone()["cnt"] < 3:
+    if cur.fetchone()["cnt"] < 2:
         cur.close(); conn.close()
-        raise ValueError("Cannot delete: game must always have at least 3 players.")
+        raise ValueError("Cannot delete: game must always have at least 2 players.")
 
     cur.execute("DELETE FROM players WHERE id = %s", (player_id,))
     conn.commit()

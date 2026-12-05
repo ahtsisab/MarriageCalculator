@@ -413,6 +413,14 @@ label {
 .status-btn.active-unseen { background: rgba(192,57,43,.15);  border-color: var(--red);      color: var(--red-lt); }
 .status-btn.active-duplee { background: rgba(201,168,76,.12); border-color: var(--gold-dim); color: var(--gold); }
 .status-btn.status-disabled { opacity: .25; cursor: not-allowed; }
+.punish-btn {
+  width: 100%; padding: 5px 2px; font-family: 'DM Mono', monospace; font-size: 9px;
+  border: 1px dashed var(--border); background: transparent;
+  color: var(--text-mute); border-radius: 4px; transition: all .12s; min-height: 0;
+}
+.punish-btn:hover { color: var(--red-lt); border-color: rgba(192,57,43,.5); }
+.punish-btn.active { border-style: solid; background: rgba(192,57,43,.2); border-color: var(--red); color: var(--red-lt); }
+.punish-btn.status-disabled { opacity: .25; cursor: not-allowed; pointer-events: none; }
 .maal-group { display: flex; align-items: center; gap: 4px; }
 .maal-label { font-family: 'DM Mono', monospace; font-size: 9px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-dim); white-space: nowrap; }
 .maal-input { width: 58px !important; text-align: right; font-family: 'DM Mono', monospace; font-size: 14px; padding: 5px 7px !important; }
@@ -619,9 +627,6 @@ body::before { display: none; }
 /* ── Hand entry card: suit pip top-right ── */
 .entry-card { position: relative; }
 .entry-suit-pip { display: none; }
-  position: absolute; top: 10px; right: 11px;
-  font-size: 13px; opacity: .2; pointer-events: none; line-height: 1;
-}
 .entry-suit-pip.red { color: var(--red-lt); opacity: .25; }
 
 /* ── Admin user game sublist ── */
@@ -744,7 +749,7 @@ body::before { display: none; }
                 style="flex:1;font-family:'DM Mono',monospace;font-size:12px;padding:10px 28px 10px 10px;
                        background:var(--surface2);border:1px solid var(--border);border-radius:8px;
                        color:var(--text);-webkit-appearance:none;appearance:none;
-                       background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' stroke='%238a7d60' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E\");
+                       background-image:url(&quot;data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' stroke='%238a7d60' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E&quot;);
                        background-repeat:no-repeat;background-position:right 8px center;cursor:pointer">
                 <option value="USD" data-symbol="$">$ USD — US Dollar</option>
                 <option value="NPR" data-symbol="Rs">Rs NPR — Nepali Rupee</option>
@@ -765,18 +770,25 @@ body::before { display: none; }
             </div>
           </div>
 
-          <!-- Penalties -->
+          <!-- Points & penalty -->
           <div style="display:flex;gap:10px;margin-bottom:12px">
             <div class="field" style="flex:1;margin-bottom:0">
-              <label>Seen Penalty</label>
+              <label>Seen Points</label>
               <input type="number" id="penalty-seen-input" value="3" min="0" max="99" inputmode="numeric"
                 style="font-family:'DM Mono',monospace;font-size:15px;text-align:center;padding:10px 8px"
                 onfocus="if(this.value==this.defaultValue)this.value=''"
                 onblur="if(this.value==='')this.value=this.defaultValue">
             </div>
             <div class="field" style="flex:1;margin-bottom:0">
-              <label>Unseen Penalty</label>
+              <label>Unseen Points</label>
               <input type="number" id="penalty-unseen-input" value="10" min="0" max="99" inputmode="numeric"
+                style="font-family:'DM Mono',monospace;font-size:15px;text-align:center;padding:10px 8px"
+                onfocus="if(this.value==this.defaultValue)this.value=''"
+                onblur="if(this.value==='')this.value=this.defaultValue">
+            </div>
+            <div class="field" style="flex:1;margin-bottom:0">
+              <label>Penalty</label>
+              <input type="number" id="penalty-punish-input" value="15" min="0" max="99" inputmode="numeric"
                 style="font-family:'DM Mono',monospace;font-size:15px;text-align:center;padding:10px 8px"
                 onfocus="if(this.value==this.defaultValue)this.value=''"
                 onblur="if(this.value==='')this.value=this.defaultValue">
@@ -815,6 +827,7 @@ body::before { display: none; }
       <div class="field">
         <label>Number of Players</label>
         <div class="player-count-row">
+          <button class="count-btn" data-n="2" onclick="setPlayerCount(2)">2</button>
           <button class="count-btn" data-n="3" onclick="setPlayerCount(3)">3</button>
           <button class="count-btn" data-n="4" onclick="setPlayerCount(4)">4</button>
           <button class="count-btn" data-n="5" onclick="setPlayerCount(5)">5</button>
@@ -1045,7 +1058,7 @@ body::before { display: none; }
           style="flex:1;font-family:'DM Mono',monospace;font-size:12px;padding:10px 28px 10px 10px;
                  background:var(--surface2);border:1px solid var(--border);border-radius:8px;
                  color:var(--text);-webkit-appearance:none;appearance:none;
-                 background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' stroke='%238a7d60' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E\");
+                 background-image:url(&quot;data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2 4l4 4 4-4' stroke='%238a7d60' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E&quot;);
                  background-repeat:no-repeat;background-position:right 8px center;cursor:pointer">
           <option value="USD" data-symbol="$">$ USD — US Dollar</option>
           <option value="NPR" data-symbol="Rs">Rs NPR — Nepali Rupee</option>
@@ -1076,7 +1089,7 @@ body::before { display: none; }
     </div>
     <div style="border-top:1px solid var(--border);padding-top:12px;margin-bottom:14px">
       <div style="display:flex;align-items:center;gap:6px;margin-bottom:10px">
-        <span style="font-family:'DM Mono',monospace;font-size:9px;text-transform:uppercase;letter-spacing:1.5px;color:var(--text-mute)">Penalties</span>
+        <span style="font-family:'DM Mono',monospace;font-size:9px;text-transform:uppercase;letter-spacing:1.5px;color:var(--text-mute)">Points &amp; Penalty</span>
         <span style="font-size:11px;color:var(--text-mute)">🔒</span>
       </div>
       <div style="display:flex;gap:8px">
@@ -1087,6 +1100,10 @@ body::before { display: none; }
         <div style="flex:1;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px">
           <div style="font-family:'DM Mono',monospace;font-size:9px;text-transform:uppercase;letter-spacing:1px;color:var(--text-mute);margin-bottom:4px">Unseen</div>
           <div id="gs-penalty-unseen" style="font-family:'Playfair Display',serif;font-size:20px;font-weight:700;color:var(--text-dim)">10</div>
+        </div>
+        <div style="flex:1;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px">
+          <div style="font-family:'DM Mono',monospace;font-size:9px;text-transform:uppercase;letter-spacing:1px;color:var(--text-mute);margin-bottom:4px">Penalty</div>
+          <div id="gs-penalty-punish" style="font-family:'Playfair Display',serif;font-size:20px;font-weight:700;color:var(--text-dim)">15</div>
         </div>
       </div>
       <div style="font-family:'DM Mono',monospace;font-size:10px;color:var(--text-mute);margin-top:8px">Set at game creation and cannot be changed.</div>
@@ -1186,6 +1203,7 @@ function showScreen(id) {
     document.getElementById('stake-input').value = '0.25';
     document.getElementById('penalty-seen-input').value = '3';
     document.getElementById('penalty-unseen-input').value = '10';
+    document.getElementById('penalty-punish-input').value = '15';
     const sel = document.getElementById('currency-select');
     if (sel) { sel.value = 'USD'; }
     selectedCurrency = { code: 'USD', symbol: '$' };
@@ -1574,6 +1592,8 @@ async function createGame() {
   const stake          = parseFloat(document.getElementById('stake-input')?.value || '0') || 0.25;
   const penaltySeen    = parseInt(document.getElementById('penalty-seen-input')?.value || '3', 10) || 3;
   const penaltyUnseen  = parseInt(document.getElementById('penalty-unseen-input')?.value || '10', 10) || 10;
+  const punishRaw      = parseInt(document.getElementById('penalty-punish-input')?.value || '15', 10);
+  const penaltyPunish  = isNaN(punishRaw) ? 15 : punishRaw;
   loading(true);
   try {
     const game = await apiFetch('/games', { method:'POST', body: JSON.stringify({
@@ -1583,6 +1603,7 @@ async function createGame() {
       allow_better_game:  _allowBetterGame,
       penalty_seen:       penaltySeen,
       penalty_unseen:     penaltyUnseen,
+      penalty_punish:     penaltyPunish,
       duplee_bonus:       document.getElementById('duplee-salami-check')?.checked
                             ? (parseInt(document.getElementById('duplee-bonus-input')?.value || '5', 10) || 5)
                             : 0,
@@ -1613,19 +1634,20 @@ async function openGame(gameId) {
     }
     _lastOpenedGameId = game.id;
     const isOwner = !!game.is_owner;
+    const isEditor = !!game.can_edit;
 
     document.getElementById('game-title-text').textContent     = game.name;
     document.getElementById('hand-game-breadcrumb').textContent = game.name;
     _renderGameBreadcrumb(game.name);
     document.getElementById('new-player-name').value = '';
 
-    const canEdit = isOwner && game.is_active;
+    const canEdit = isEditor && game.is_active;
 
     // Show/hide owner-only controls
     document.getElementById('add-hand-btn').style.display         = canEdit ? '' : 'none';
     document.getElementById('end-game-btn').style.display         = canEdit ? '' : 'none';
     document.getElementById('add-player-section').style.display   = canEdit ? 'block' : 'none';
-    document.getElementById('game-settings-btn').style.display    = canEdit ? '' : 'none';
+    document.getElementById('game-settings-btn').style.display    = (isOwner && game.is_active) ? '' : 'none';
     document.getElementById('share-btn').style.display            = game.is_active ? '' : 'none';
     document.getElementById('resume-game-header-btn').style.display = 'none'; // set by _applyEndedGameUI if needed
 
@@ -1653,7 +1675,7 @@ function renderPlayerRoster(players, canEdit, board) {
   document.getElementById('player-roster').innerHTML = players.map(p => {
     const canDelete    = canEdit && !playedIds.has(p.id);
     // Hide the deactivate switch if this player is active and we're at the minimum
-    const canDeactivate = p.is_active ? activeCount > 3 : activeCount < 6;
+    const canDeactivate = p.is_active ? activeCount > 2 : activeCount < 6;
 
     return `
     <div class="player-chip ${p.is_active ? '' : 'inactive'}">
@@ -1675,7 +1697,7 @@ function renderPlayerRoster(players, canEdit, board) {
 async function _refreshGameView() {
   const board = await apiFetch(`/games/${currentGame.id}/scoreboard`);
   currentGame._lastBoard = board;
-  const canEdit = !!currentGame.is_owner && !!currentGame.is_active;
+  const canEdit = !!currentGame.can_edit && !!currentGame.is_active;
   renderPlayerRoster(currentGame.players, canEdit, board);
   renderScoreboard(currentGame.players, board);
   return board;
@@ -1687,23 +1709,23 @@ async function togglePlayerActive(pid, currently) {
   if (!p) return;
   const newActive = !currently;
 
-  // Enforce min-3-active rule client-side before optimistic flip
+  // Enforce min-2-active rule client-side before optimistic flip
   const activeCount = currentGame.players.filter(p => p.is_active).length;
-  if (currently && activeCount <= 3) { showError('add-player-error', 'At least 3 players must be active.'); return; }
+  if (currently && activeCount <= 2) { showError('add-player-error', 'At least 2 players must be active.'); return; }
   if (!currently && activeCount >= 6) { showError('add-player-error', 'Maximum 6 active players.'); return; }
 
   p.is_active = newActive;
-  renderPlayerRoster(currentGame.players, !!currentGame.is_owner && !!currentGame.is_active, currentGame._lastBoard);
+  renderPlayerRoster(currentGame.players, !!currentGame.can_edit && !!currentGame.is_active, currentGame._lastBoard);
 
   // Background sync
   try {
     const updated = await apiFetch(`/players/${pid}`, { method:'PATCH', body: JSON.stringify({ is_active: newActive }) });
     p.is_active = updated.is_active; // confirm from server
-    renderPlayerRoster(currentGame.players, !!currentGame.is_owner && !!currentGame.is_active, currentGame._lastBoard);
+    renderPlayerRoster(currentGame.players, !!currentGame.can_edit && !!currentGame.is_active, currentGame._lastBoard);
   } catch(e) {
     // Roll back
     p.is_active = currently;
-    renderPlayerRoster(currentGame.players, !!currentGame.is_owner && !!currentGame.is_active, currentGame._lastBoard);
+    renderPlayerRoster(currentGame.players, !!currentGame.can_edit && !!currentGame.is_active, currentGame._lastBoard);
     _showSyncError(e.message);
   }
 }
@@ -1732,7 +1754,7 @@ async function doDeletePlayer(pid, name) {
     await apiFetch(`/players/${pid}`, { method:'DELETE' });
     currentGame.players = currentGame.players.filter(p => p.id !== pid);
     await _refreshGameView();
-    document.getElementById('add-player-section').style.display = currentGame.is_owner ? 'block' : 'none';
+    document.getElementById('add-player-section').style.display = currentGame.can_edit ? 'block' : 'none';
   } catch(e) { alert('Could not delete: ' + e.message); }
   finally { loading(false); }
 }
@@ -1751,7 +1773,7 @@ async function addPlayer() {
     currentGame.players.push(player);
     document.getElementById('new-player-name').value = '';
     await _refreshGameView();
-    document.getElementById('add-player-section').style.display = currentGame.is_owner ? 'block' : 'none';
+    document.getElementById('add-player-section').style.display = currentGame.can_edit ? 'block' : 'none';
   } catch(e) { showError('add-player-error', e.message); }
   finally { loading(false); }
 }
@@ -1763,7 +1785,7 @@ async function refreshScoreboard() {
   try {
     const board = await apiFetch(`/games/${currentGame.id}/scoreboard`);
     currentGame._lastBoard = board;
-    const canEdit = !!currentGame.is_owner && !!currentGame.is_active;
+    const canEdit = !!currentGame.can_edit && !!currentGame.is_active;
     renderPlayerRoster(currentGame.players, canEdit, board);
     renderScoreboard(currentGame.players, board);
   } catch(e) { /* silent on auto-refresh; manual refresh shows alert below */ throw e; }
@@ -1826,7 +1848,7 @@ function renderCondensedScoreboard(players, board) {
   const bb = lastHand.better_game ? `<span class="better-badge">2×</span>` : '';
   const lastCells = players.map(p => {
     const e = byPlayer[p.id]; if (!e) return `<td style="color:var(--text-mute)">—</td>`;
-    const icon = e.is_winner ? ` <span class="winner-icon">👑</span>` : '';
+    const icon = e.is_winner ? ` <span class="winner-icon">👑</span>` : e.is_punished ? ` <span class="unseen-icon" title="Penalized">⚖</span>` : e.status === 'unseen' ? ` <span class="unseen-icon">🙈</span>` : '';
     return `<td class="${ptsClass(e.points)}">${e.points > 0 ? '+'+e.points : e.points}${icon}</td>`;
   }).join('');
 
@@ -1898,7 +1920,7 @@ function renderScoreboard(players, board) {
     const bb = h.better_game ? `<span class="better-badge">2×</span>` : '';
     const cells = players.map(p => {
       const e = byPlayer[p.id]; if (!e) return `<td style="color:var(--text-mute)">—</td>`;
-      const icon = e.is_winner ? ` <span class="winner-icon">👑</span>` : e.status === 'unseen' ? ` <span class="unseen-icon">🙈</span>` : '';
+      const icon = e.is_winner ? ` <span class="winner-icon">👑</span>` : e.is_punished ? ` <span class="unseen-icon" title="Penalized">⚖</span>` : e.status === 'unseen' ? ` <span class="unseen-icon">🙈</span>` : '';
       return `<td class="${ptsClass(e.points)}">${e.points > 0 ? '+'+e.points : e.points}${icon}</td>`;
     }).join('');
     return `
@@ -1921,13 +1943,13 @@ function renderHandDetail(hand, players, isLast) {
     if (!e) return `<div class="hand-detail-card" style="opacity:.3"><div class="hd-name">${esc(p.name)}</div><div class="hd-row"><span>Not in hand</span></div></div>`;
     const pts = e.points;
     return `<div class="hand-detail-card">
-      <div class="hd-name">${esc(p.name)} ${e.is_winner ? '👑' : e.status === 'unseen' ? '🙈' : ''}</div>
-      <div class="hd-row"><span>Status</span><span>${e.status.charAt(0).toUpperCase()+e.status.slice(1)}</span></div>
+      <div class="hd-name">${esc(p.name)} ${e.is_winner ? '👑' : e.is_punished ? '⚖' : e.status === 'unseen' ? '🙈' : ''}</div>
+      <div class="hd-row"><span>Status</span><span>${e.is_punished ? 'Penalized' : e.status.charAt(0).toUpperCase()+e.status.slice(1)}</span></div>
       <div class="hd-row"><span>Maal</span><span>${e.maal}</span></div>
       <div class="hd-row"><span>Pts</span><span class="${ptsClass(pts)}">${pts > 0 ? '+'+pts : pts}</span></div>
     </div>`;
   }).join('');
-  const editBtn = (isLast && currentGame?.is_owner)
+  const editBtn = (isLast && currentGame?.can_edit)
     ? `<div style="margin-top:10px"><button class="btn-ghost btn-sm" onclick="editLastHand(${hand.id})">✏️ Edit this hand</button></div>`
     : '';
   return `${note}<div class="hand-detail-grid">${cards}</div>${editBtn}`;
@@ -1937,7 +1959,7 @@ function toggleHandDetail(id) { document.getElementById(id)?.classList.toggle('o
 // ── Add Hand ──────────────────────────────────────────────────────────────────
 function showAddHand() {
   const active = currentGame?.players.filter(p => p.is_active) || [];
-  if (active.length < 3) { alert('At least 3 players must be active.'); return; }
+  if (active.length < 2) { alert('At least 2 players must be active.'); return; }
   _editingHandId = null;
   handEntries = active.map(p => ({ player_id: p.id, name: p.name, status: 'unseen', maal: null, is_winner: false }));
   isBetterGame = false; renderBetterGameToggle(); renderHandEntries(); _checkHandReady();
@@ -1973,6 +1995,8 @@ function renderHandEntries() {
               ${dis ? 'disabled' : `onclick="setStatus(${i},'${s}')"`}>${s}</button>`;
           }).join('')}
         </div>
+        <button class="punish-btn ${e.is_punished ? 'active' : ''} ${e.is_winner ? 'status-disabled' : ''}"
+          ${e.is_winner ? 'disabled' : `onclick="togglePunish(${i})"`}>⚖ ${e.is_punished ? `Penalized (−${currentGame?.penalty_punish ?? 15} → winner)` : 'Penalty'}</button>
         <div class="maal-group">
           <span class="maal-label">Maal</span>
           <input type="number" class="maal-input" value="${e.status === 'unseen' ? '' : (e.maal ?? '')}" min="0" id="maal-${i}"
@@ -1986,7 +2010,7 @@ function renderHandEntries() {
     </div>`).join('');
 }
 function setWinner(idx) {
-  handEntries.forEach((e, i) => { e.is_winner = i===idx; if (i===idx && e.status==='unseen') e.status='seen'; });
+  handEntries.forEach((e, i) => { e.is_winner = i===idx; if (i===idx) { e.is_punished = false; if (e.status==='unseen') e.status='seen'; } });
   document.getElementById('add-hand-error').classList.remove('visible');
   renderHandEntries();
   _checkHandReady();
@@ -1994,7 +2018,17 @@ function setWinner(idx) {
 function setStatus(idx, s) {
   if (s==='unseen' && handEntries[idx].is_winner) return;
   handEntries[idx].status = s;
+  handEntries[idx].is_punished = false;  // choosing a status manually lifts the punishment
   if (s === 'unseen') handEntries[idx].maal = null;
+  renderHandEntries();
+  _checkHandReady();
+}
+// Punished = treated as unseen, and pays the game's punishment points to the winner
+function togglePunish(idx) {
+  const e = handEntries[idx];
+  if (e.is_winner) return;
+  e.is_punished = !e.is_punished;
+  if (e.is_punished) { e.status = 'unseen'; e.maal = null; }
   renderHandEntries();
   _checkHandReady();
 }
@@ -2029,9 +2063,10 @@ function _showSyncError(msg) {
 }
 
 // Compute points locally using same formula as server
-function _computePointsLocally(entries, betterGame, penaltySeen, penaltyUnseen, dupleeBonus = 0) {
+function _computePointsLocally(entries, betterGame, penaltySeen, penaltyUnseen, dupleeBonus = 0, penaltyPunish = 0) {
   const n = entries.length;
   const result = entries.map(e => ({ ...e }));
+  result.forEach(e => { if (e.is_punished) e.status = 'unseen'; });
   const winner = result.find(e => e.is_winner);
 
   // Apply duplee bonus to winner's effective maal
@@ -2047,7 +2082,8 @@ function _computePointsLocally(entries, betterGame, penaltySeen, penaltyUnseen, 
   result.forEach(e => {
     if (e.is_winner) return;
     const penalty = e.status === 'seen' ? penaltySeen : e.status === 'unseen' ? penaltyUnseen : 0;
-    e.points = -1 * (totalMaal + penalty - (e.maal ?? 0) * n);
+    const extra = e.is_punished ? penaltyPunish : 0;
+    e.points = -1 * (totalMaal + penalty + extra - (e.maal ?? 0) * n);
     nonWinnerTotal += e.points;
   });
   winner.points = -nonWinnerTotal;
@@ -2080,6 +2116,7 @@ function editLastHand(handId) {
       status: e.status,
       maal: e.maal === 0 && e.status === 'unseen' ? null : e.maal,
       is_winner: e.is_winner,
+      is_punished: !!e.is_punished,
     };
   });
 
@@ -2106,7 +2143,7 @@ function goToCurrentGame() { if (currentGame) openGame(currentGame.id); else sho
 // Use this after optimistic updates — switches to game screen without a full reload
 function goToCurrentGameInPlace() {
   if (!currentGame) { showScreen('screen-home'); return; }
-  const canEdit = !!currentGame.is_owner && !!currentGame.is_active;
+  const canEdit = !!currentGame.can_edit && !!currentGame.is_active;
   renderPlayerRoster(currentGame.players, canEdit, currentGame._lastBoard);
   renderScoreboard(currentGame.players, currentGame._lastBoard);
   showScreen('screen-game');
@@ -2121,7 +2158,7 @@ async function finalizeHand() {
   const gameId     = currentGame.id;
   const payload    = {
     better_game: isBetterGame,
-    entries: handEntries.map(e => ({ player_id:e.player_id, status:e.status, maal: e.maal ?? 0, is_winner:e.is_winner })),
+    entries: handEntries.map(e => ({ player_id:e.player_id, status:e.status, maal: e.maal ?? 0, is_winner:e.is_winner, is_punished: !!e.is_punished })),
   };
 
   // ── Optimistic update ──────────────────────────────────────────────────────
@@ -2132,6 +2169,7 @@ async function finalizeHand() {
     currentGame.penalty_seen   ?? 3,
     currentGame.penalty_unseen ?? 10,
     currentGame.duplee_bonus   ?? 0,
+    currentGame.penalty_punish ?? 15,
   );
   const board = currentGame._lastBoard || { hands: [], totals: {} };
   const nextHandNum = (board.hands.length ? Math.max(...board.hands.map(h => h.hand_number)) : 0) + 1;
@@ -2145,6 +2183,7 @@ async function finalizeHand() {
     entries: scored.map(e => ({
       player_id: e.player_id, player_name: e.name,
       status: e.status, maal: e.maal, points: e.points, is_winner: e.is_winner,
+      is_punished: !!e.is_punished,
     })),
     _optimistic: true,
   };
@@ -2218,16 +2257,17 @@ async function doResumeGame() {
   try {
     await apiFetch(`/games/${currentGame.id}/resume`, { method: 'POST' });
     currentGame.is_active = true;
-    const isOwner = !!currentGame.is_owner;
-    document.getElementById('add-hand-btn').style.display         = isOwner ? '' : 'none';
-    document.getElementById('end-game-btn').style.display         = isOwner ? '' : 'none';
-    document.getElementById('add-player-section').style.display   = isOwner ? 'block' : 'none';
+    const isOwner  = !!currentGame.is_owner;
+    const isEditor = !!currentGame.can_edit;
+    document.getElementById('add-hand-btn').style.display         = isEditor ? '' : 'none';
+    document.getElementById('end-game-btn').style.display         = isEditor ? '' : 'none';
+    document.getElementById('add-player-section').style.display   = isEditor ? 'block' : 'none';
     document.getElementById('share-btn').style.display            = '';
     document.getElementById('game-settings-btn').style.display    = isOwner ? '' : 'none';
     document.getElementById('resume-game-header-btn').style.display = 'none';
     document.getElementById('settlement-panel').style.display     = 'none';
     document.getElementById('game-title-text').querySelectorAll('.ended-badge').forEach(b => b.remove());
-    renderPlayerRoster(currentGame.players, isOwner, currentGame._lastBoard);
+    renderPlayerRoster(currentGame.players, isEditor, currentGame._lastBoard);
   } catch(e) { alert('Could not resume: ' + e.message); }
   finally { loading(false); }
 }
@@ -2255,7 +2295,7 @@ function _applyEndedGameUI() {
   document.getElementById('share-btn').style.display          = 'none';
   // Show resume button (owner only)
   const resumeHeaderBtn = document.getElementById('resume-game-header-btn');
-  if (resumeHeaderBtn) resumeHeaderBtn.style.display = currentGame?.is_owner ? '' : 'none';
+  if (resumeHeaderBtn) resumeHeaderBtn.style.display = currentGame?.can_edit ? '' : 'none';
   // Re-render player roster as read-only (game ended, no editing regardless of ownership)
   if (currentGame) {
     renderPlayerRoster(currentGame.players, false, currentGame._lastBoard);
@@ -2342,6 +2382,7 @@ function showGameSettings() {
   document.getElementById('gs-better-game-label').textContent = _gsBetterGame ? 'On' : 'Off';
   document.getElementById('gs-penalty-seen').textContent   = currentGame.penalty_seen   ?? 3;
   document.getElementById('gs-penalty-unseen').textContent = currentGame.penalty_unseen ?? 10;
+  document.getElementById('gs-penalty-punish').textContent = currentGame.penalty_punish ?? 15;
   const dbi = document.getElementById('gs-duplee-bonus');
   const dsCheck = document.getElementById('gs-duplee-check');
   const dsVal   = document.getElementById('gs-duplee-value');
@@ -2397,14 +2438,36 @@ async function showShareDialog() {
     const membersList    = document.getElementById('share-members-list');
     if (data.members && data.members.length) {
       membersSection.style.display = 'block';
-      membersList.innerHTML = data.members.map(m =>
-        `<div class="member-item">${esc(m.name)}</div>`).join('');
+      const isOwner = !!currentGame.is_owner;
+      membersList.innerHTML = data.members.map(m => {
+        const adminCtl = isOwner
+          ? `<span style="margin-left:auto;display:flex;align-items:center;gap:6px">
+               <span id="admin-lbl-${m.id}" style="font-size:9px;text-transform:uppercase;letter-spacing:1px;color:var(--text-mute)">Admin</span>
+               <button class="chip-switch ${m.is_admin ? 'on' : ''}" id="admin-sw-${m.id}"
+                 onclick="toggleMemberAdmin(${m.id}, ${m.is_admin ? 'true' : 'false'})"
+                 title="Let ${esc(m.name)} add hands, edit the game, and end/resume it"></button>
+             </span>`
+          : (m.is_admin ? `<span style="margin-left:auto;font-size:9px;text-transform:uppercase;letter-spacing:1px;color:var(--gold)">Admin</span>` : '');
+        return `<div class="member-item">${esc(m.name)}${adminCtl}</div>`;
+      }).join('');
     } else {
       membersSection.style.display = 'none';
     }
     document.getElementById('share-dialog-overlay').classList.add('visible');
   } catch(e) { alert('Could not get share code: ' + e.message); }
   finally { loading(false); }
+}
+
+async function toggleMemberAdmin(userId, currently) {
+  const sw = document.getElementById(`admin-sw-${userId}`);
+  const next = !currently;
+  if (sw) { sw.classList.toggle('on', next); sw.setAttribute('onclick', `toggleMemberAdmin(${userId}, ${next})`); }
+  try {
+    await apiFetch(`/games/${currentGame.id}/members/${userId}/admin`, { method: 'PUT', body: JSON.stringify({ is_admin: next }) });
+  } catch(e) {
+    if (sw) { sw.classList.toggle('on', currently); sw.setAttribute('onclick', `toggleMemberAdmin(${userId}, ${currently})`); }
+    alert('Could not update admin: ' + e.message);
+  }
 }
 
 function closeShareDialog() {
