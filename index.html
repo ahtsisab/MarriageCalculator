@@ -411,13 +411,14 @@ label {
 .status-btn.active-duplee { background: rgba(201,168,76,.12); border-color: var(--gold-dim); color: var(--gold); }
 .status-btn.status-disabled { opacity: .25; cursor: not-allowed; }
 .punish-btn {
-  width: 100%; padding: 5px 2px; font-family: 'DM Mono', monospace; font-size: 9px;
+  margin-left: auto; flex-shrink: 0; white-space: nowrap;
+  padding: 4px 7px; font-family: 'DM Mono', monospace; font-size: 10px; letter-spacing: 0;
   border: 1px dashed var(--border); background: transparent;
   color: var(--text-mute); border-radius: 4px; transition: all .12s; min-height: 0;
 }
-.punish-btn:hover { color: var(--red-lt); border-color: rgba(192,57,43,.5); }
+.punish-btn:not(.active) { filter: grayscale(1); opacity: .6; }
+.punish-btn:hover { filter: none; opacity: 1; border-color: rgba(192,57,43,.5); }
 .punish-btn.active { border-style: solid; background: rgba(192,57,43,.2); border-color: var(--red); color: var(--red-lt); }
-.punish-btn.status-disabled { opacity: .25; cursor: not-allowed; pointer-events: none; }
 .maal-group { display: flex; align-items: center; gap: 4px; }
 .maal-label { font-family: 'DM Mono', monospace; font-size: 9px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-dim); white-space: nowrap; }
 .maal-input { width: 58px !important; text-align: right; font-family: 'DM Mono', monospace; font-size: 14px; padding: 5px 7px !important; }
@@ -2018,8 +2019,6 @@ function renderHandEntries() {
               ${dis ? 'disabled' : `onclick="setStatus(${i},'${s}')"`}>${s}</button>`;
           }).join('')}
         </div>
-        <button class="punish-btn ${e.is_punished ? 'active' : ''} ${e.is_winner ? 'status-disabled' : ''}"
-          ${e.is_winner ? 'disabled' : `onclick="togglePunish(${i})"`}>🚩 ${e.is_punished ? `Penalized (−${currentGame?.penalty_punish ?? 15} → winner)` : 'Penalty'}</button>
         <div class="maal-group">
           <span class="maal-label">Maal</span>
           <input type="number" class="maal-input" value="${e.status === 'unseen' ? '' : (e.maal ?? '')}" min="0" id="maal-${i}"
@@ -2028,6 +2027,10 @@ function renderHandEntries() {
           ${e.is_winner && e.status === 'duplee' && (currentGame?.duplee_bonus ?? 0) > 0
             ? `<span style="font-family:'DM Mono',monospace;font-size:11px;color:var(--gold);border:1px solid var(--gold-dim);border-radius:4px;padding:3px 6px;white-space:nowrap">+${currentGame.duplee_bonus} bonus</span>`
             : ''}
+          ${e.is_winner ? '' : `<button class="punish-btn ${e.is_punished ? 'active' : ''}" onclick="togglePunish(${i})"
+            title="${e.is_punished
+              ? `Penalized: treated as unseen and pays ${currentGame?.penalty_punish ?? 15} to the winner. Tap to remove.`
+              : 'Penalize this player'}">🚩${e.is_punished ? ` −${currentGame?.penalty_punish ?? 15}` : ''}</button>`}
         </div>
       </div>
     </div>`).join('');
