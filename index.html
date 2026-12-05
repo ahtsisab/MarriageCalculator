@@ -1859,7 +1859,7 @@ function fmtPts(n) { return n > 0 ? `+${n}` : `${n}`; }
 
 function entryIcon(e) {
   if (e.is_winner)        return ` <span class="winner-icon">👑</span>`;
-  if (e.is_punished)      return ` <span class="unseen-icon" title="Penalized">⚖</span>`;
+  if (e.is_punished)      return ` <span class="unseen-icon" title="Penalized">🚩</span>`;
   if (e.status === 'unseen') return ` <span class="unseen-icon">🙈</span>`;
   return '';
 }
@@ -2019,7 +2019,7 @@ function renderHandEntries() {
           }).join('')}
         </div>
         <button class="punish-btn ${e.is_punished ? 'active' : ''} ${e.is_winner ? 'status-disabled' : ''}"
-          ${e.is_winner ? 'disabled' : `onclick="togglePunish(${i})"`}>⚖ ${e.is_punished ? `Penalized (−${currentGame?.penalty_punish ?? 15} → winner)` : 'Penalty'}</button>
+          ${e.is_winner ? 'disabled' : `onclick="togglePunish(${i})"`}>🚩 ${e.is_punished ? `Penalized (−${currentGame?.penalty_punish ?? 15} → winner)` : 'Penalty'}</button>
         <div class="maal-group">
           <span class="maal-label">Maal</span>
           <input type="number" class="maal-input" value="${e.status === 'unseen' ? '' : (e.maal ?? '')}" min="0" id="maal-${i}"
