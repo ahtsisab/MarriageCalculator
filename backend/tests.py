@@ -1175,7 +1175,7 @@ class TestFrontend(unittest.TestCase):
             # Navigation
             "showScreen", "openGame", "goToCurrentGame",
             # New game
-            "setPlayerCount", "createGame", "setCurrency",
+            "addPlayerRow", "removePlayerRow", "createGame", "setCurrency",
             "toggleGameOptions", "toggleAllowBetterGame",
             "pickSuggestionPill", "loadPlayerSuggestions",
             # Game
@@ -1571,6 +1571,473 @@ class TestFrontendLogic(unittest.TestCase):
         ctx.eval("delete ss['mc-pending-join']; _renderJoinHint()")   # joined
         self.assertTrue(self._q(ctx, "hint.hidden"))
         self.assertEqual(self._q(ctx, "hint.innerHTML"), "")
+
+    # ── Add Hand: live points preview ───────────────────────────────────────
+    def test_points_preview_matches_saved_scoring(self):
+        from hand_model import compute_points
+        ctx = self._ctx(["fmtPts", "ptsClass", "_computePointsLocally", "_scoreHandEntries", "_updatePointsPreview"], r"""
+            var els = { 'hand-preview-hint': { textContent: '' } };
+            for (let i = 0; i < 3; i++) els['pts-prev-' + i] = { textContent: '', className: '' };
+            var document = { getElementById: id => els[id] || null };
+            var isBetterGame = false;
+            var currentGame = { penalty_seen: 3, penalty_unseen: 10, duplee_bonus: 0, penalty_punish: 15 };
+            var handEntries = [
+              { player_id: 1, status: 'seen',   maal: 10,   is_winner: false },
+              { player_id: 2, status: 'seen',   maal: null, is_winner: false },
+              { player_id: 3, status: 'unseen', maal: null, is_winner: false, is_punished: true }];
+        """)
+        ctx.eval("_updatePointsPreview()")
+        self.assertEqual(self._q(ctx, "els['pts-prev-0'].textContent"), "")          # no winner yet
+        self.assertIn("winner", self._q(ctx, "els['hand-preview-hint'].textContent"))
+        ctx.eval("handEntries[0].is_winner = true; isBetterGame = true; _updatePointsPreview()")
+        rows = [{"player_id": 1, "status": "seen", "maal": 10, "is_winner": True, "is_punished": False},
+                {"player_id": 2, "status": "seen", "maal": 0, "is_winner": False, "is_punished": False},
+                {"player_id": 3, "status": "unseen", "maal": 0, "is_winner": False, "is_punished": True}]
+        expected = [f"{p:+d}" if p else "0" for p in
+                    (e["points"] for e in compute_points(rows, better_game=True, penalty_punish=15))]
+        self.assertEqual(self._q(ctx, "[0,1,2].map(i => els['pts-prev-' + i].textContent)"), expected)
+        self.assertEqual(self._q(ctx, "els['hand-preview-hint'].textContent"), "")
+        self.assertIn("pts-pos", self._q(ctx, "els['pts-prev-0'].className"))
+
+    # ── New game form ───────────────────────────────────────────────────────
+    _NEW_GAME_FAKES = r"""
+        var MIN_PLAYERS = 2, MAX_PLAYERS = 6;
+        var els = { 'new-game-name': { value: '' } };
+        var rows = [];
+        var document = {
+          getElementById: id => els[id] || null,
+          querySelectorAll: sel => sel === '#player-inputs input' ? rows : [] };
+        function setRows(names) { rows = names.map(v => ({ value: v })); }
+    """
+
+    def test_create_game_says_what_is_missing(self):
+        ctx = self._ctx(["_playerNameValues", "_createGameBlocker"], self._NEW_GAME_FAKES)
+        check = lambda: self._q(ctx, "_createGameBlocker()")
+        ctx.eval("setRows(['Ram', 'Shyam'])")
+        self.assertEqual(check(), "Add a game name.")
+        ctx.eval("els['new-game-name'].value = 'Friday'; setRows(['Ram', ''])")
+        self.assertEqual(check(), "Name player 2.")
+        ctx.eval("setRows(['Ram', 'Shyam', ''])")
+        self.assertEqual(check(), "Name player 3, or remove that row.")
+        ctx.eval("setRows(['Ram', 'ram '])")
+        self.assertEqual(check(), '"ram" is listed twice.')
+        ctx.eval("setRows(['Ram', 'Shyam'])")
+        self.assertEqual(check(), "")
+
+    def test_last_game_settings_are_remembered(self):
+        ctx = self._ctx(["_loadLastSettings", "_saveLastSettings"], r"""
+            var store = {};
+            var localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+            var STORAGE_LAST_SETTINGS = 'mc-last-settings';
+            var DEFAULT_SETTINGS = { currency: 'USD', stake: 0.25, seen: 3, unseen: 10, punish: 15, duplee: 0, betterGame: false };
+        """)
+        self.assertEqual(self._q(ctx, "_loadLastSettings().currency"), "USD")     # first time: defaults
+        ctx.eval("_saveLastSettings({ currency: 'NPR', stake: 10, seen: 5, unseen: 12, punish: 20, duplee: 5, betterGame: true })")
+        self.assertEqual(self._q(ctx, "_loadLastSettings()"),
+                         {"currency": "NPR", "stake": 10, "seen": 5, "unseen": 12, "punish": 20, "duplee": 5, "betterGame": True})
+        ctx.eval("store['mc-last-settings'] = '{broken'")                         # corrupt storage
+        self.assertEqual(self._q(ctx, "_loadLastSettings().stake"), 0.25)
+        ctx.eval("localStorage.getItem = () => { throw new Error('blocked'); }")  # storage blocked
+        self.assertEqual(self._q(ctx, "_loadLastSettings().punish"), 15)
+
+    # ── Live refresh ────────────────────────────────────────────────────────
+    def _live(self):
+        ctx = self._ctx(self._OUTBOX_FNS + ["_liveRefresh"], self._OUTBOX_FAKES + r"""
+            var draws = 0, toasts = [];
+            function renderScoreboard() { draws++; } function _applyGameStateUI() {}
+            function showToast(m) { toasts.push(m); }
+            var document = { getElementById: () => ({ textContent: '' }) };
+            currentGame.is_active = true; currentGame.can_edit = true; currentGame.name = 'G';
+            function serverGame(extra) {
+              return Object.assign({ id: 1, name: 'G', is_active: true, can_edit: true,
+                players: JSON.parse(JSON.stringify(currentGame.players)) }, extra || {});
+            }
+        """)
+        ctx.eval("var _outbox = _loadOutbox();")
+        return ctx
+
+    def test_live_refresh_skips_redraw_when_nothing_changed(self):
+        ctx = self._live()
+        ctx.eval("responses = [{ body: serverGame() }, { body: { hands: [], totals: {} } }]")
+        ctx.eval("_liveRefresh()").get()
+        self.assertEqual(self._q(ctx, "draws"), 0)
+
+    def test_live_refresh_shows_other_phones_changes(self):
+        ctx = self._live()
+        hand = "{ id: 5, hand_number: 1, client_id: 'z', entries: [{ player_id: 1, points: 7 }] }"
+        ctx.eval(f"""responses = [{{ body: serverGame({{ is_active: false }}) }},
+                                  {{ body: {{ hands: [{hand}], totals: {{ 1: 7 }} }} }}]""")
+        ctx.eval("_liveRefresh()").get()
+        self.assertEqual(self._q(ctx, "draws"), 1)
+        self.assertEqual(self._q(ctx, "currentGame._lastBoard.hands.length"), 1)
+        self.assertEqual(self._q(ctx, "toasts"), ["This game has been ended."])
+
+    def test_live_refresh_keeps_this_phones_unsynced_rename(self):
+        ctx = self._live()
+        ctx.eval("_outbox.push({ id: 'r1', userId: 7, gameId: 1, kind: 'player-rename', playerId: 2, value: 'Shyamu' })")
+        ctx.eval("responses = [{ body: serverGame() }, { body: { hands: [], totals: {} } }]")  # server: still 'Shyam'
+        ctx.eval("_liveRefresh()").get()
+        self.assertEqual(self._q(ctx, "currentGame.players[1].name"), "Shyamu")
+
+    # ── Hand entry rules ────────────────────────────────────────────────────
+    _HAND_FAKES = r"""
+        var SUITS = ['♠','♥','♦','♣','♠','♥'], SUIT_RED = [false, true, true, false, false, true];
+        var hostEl = { innerHTML: '' };
+        var document = { getElementById: id => id === 'hand-entries' ? hostEl : { classList: { remove() {} } } };
+        function _checkHandReady() {} function _updatePointsPreview() {}
+        var currentGame = { penalty_punish: 15, duplee_bonus: 5 };
+        var handEntries = [
+          { player_id: 1, name: 'Ram',      status: 'unseen', maal: null, is_winner: false },
+          { player_id: 2, name: '<b>Hari</b>', status: 'seen', maal: 4,   is_winner: false },
+          { player_id: 3, name: 'Gita',     status: 'seen',   maal: 2,    is_winner: false }];
+    """
+
+    def _hand(self):
+        return self._ctx(["esc", "renderHandEntries", "setWinner", "setStatus", "togglePunish"], self._HAND_FAKES)
+
+    def test_winner_cannot_be_unseen_or_penalized(self):
+        ctx = self._hand()
+        ctx.eval("togglePunish(0); setWinner(0)")          # penalized+unseen player picked as winner
+        self.assertEqual(self._q(ctx, "[handEntries[0].status, !!handEntries[0].is_punished]"), ["seen", False])
+        ctx.eval("setStatus(0, 'unseen'); togglePunish(0)")  # both refused for the winner
+        self.assertEqual(self._q(ctx, "[handEntries[0].status, !!handEntries[0].is_punished]"), ["seen", False])
+        ctx.eval("setWinner(2)")                             # moving the win clears the old winner
+        self.assertEqual(self._q(ctx, "handEntries.map(e => e.is_winner)"), [False, False, True])
+
+    def test_penalty_forces_unseen_and_choosing_a_status_lifts_it(self):
+        ctx = self._hand()
+        ctx.eval("togglePunish(1)")
+        self.assertEqual(self._q(ctx, "[handEntries[1].status, handEntries[1].maal, handEntries[1].is_punished]"),
+                         ["unseen", None, True])
+        ctx.eval("setStatus(1, 'seen')")
+        self.assertEqual(self._q(ctx, "[handEntries[1].status, handEntries[1].is_punished]"), ["seen", False])
+        ctx.eval("togglePunish(2); togglePunish(2)")         # second tap removes it
+        self.assertFalse(self._q(ctx, "handEntries[2].is_punished"))
+
+    def test_hand_cards_show_the_right_controls(self):
+        ctx = self._hand()
+        ctx.eval("setWinner(2); handEntries[2].status = 'duplee'; togglePunish(1)")
+        cards = self._q(ctx, "hostEl.innerHTML.split('entry-card ').slice(1)")
+        self.assertEqual(len(cards), 3)
+        self.assertIn("🚩 Penalty", cards[0])                 # plain player: labelled button
+        self.assertIn('disabled style="opacity:.35', cards[0])  # unseen: maal box disabled
+        self.assertIn("🚩 −15", cards[1])                     # penalized player shows the cost
+        self.assertIn("&lt;b&gt;Hari&lt;/b&gt;", cards[1])    # names are escaped
+        self.assertNotIn("punish-btn", cards[2])             # winner has no penalty button
+        self.assertIn("+5 bonus", cards[2])                  # duplee winner sees the bonus
+
+    # ── Who sees which game controls ────────────────────────────────────────
+    _PERM_IDS = ["add-hand-btn", "end-game-btn", "resume-game-header-btn", "add-player-section",
+                 "game-settings-btn", "share-btn"]
+
+    def _visible(self, game, admin_mode=False):
+        import json as _json
+        ctx = self._ctx(["applyGamePermissions"], f"""
+            var els = {{}};
+            {_json.dumps(self._PERM_IDS)}.forEach(id => els[id] = {{ style: {{ display: '' }} }});
+            var document = {{ getElementById: id => els[id] || null }};
+            var rosterEditable = null;
+            function renderPlayerRoster(p, canEdit) {{ rosterEditable = canEdit; }}
+            var _adminMode = {_json.dumps(admin_mode)};
+            var currentGame = Object.assign({{ players: [] }}, {_json.dumps(game)});
+            applyGamePermissions();
+        """)
+        shown = self._q(ctx, f"{_json.dumps(self._PERM_IDS)}.filter(id => els[id].style.display !== 'none')")
+        return set(shown), self._q(ctx, "rosterEditable")
+
+    def test_owner_sees_everything_while_active(self):
+        shown, roster = self._visible({"is_active": True, "can_edit": True, "is_owner": True})
+        self.assertEqual(shown, {"add-hand-btn", "end-game-btn", "add-player-section", "game-settings-btn", "share-btn"})
+        self.assertTrue(roster)
+
+    def test_admin_member_can_play_but_not_change_settings(self):
+        shown, roster = self._visible({"is_active": True, "can_edit": True, "is_owner": False})
+        self.assertEqual(shown, {"add-hand-btn", "end-game-btn", "add-player-section", "share-btn"})
+        self.assertTrue(roster)
+
+    def test_plain_member_only_views_and_shares(self):
+        shown, roster = self._visible({"is_active": True, "can_edit": False, "is_owner": False})
+        self.assertEqual(shown, {"share-btn"})
+        self.assertFalse(roster)
+
+    def test_ended_game_offers_only_resume(self):
+        shown, roster = self._visible({"is_active": False, "can_edit": True, "is_owner": True})
+        self.assertEqual(shown, {"resume-game-header-btn"})
+        self.assertFalse(roster)
+
+    def test_site_admin_view_is_read_only(self):
+        shown, roster = self._visible({"is_active": True, "can_edit": True, "is_owner": True}, admin_mode=True)
+        self.assertEqual(shown, set())
+        self.assertFalse(roster)
+
+    # ── "Waiting to sync" bar ───────────────────────────────────────────────
+    def _sync_bar(self, ops, online=True, flushing=False, retrying=False):
+        import json as _json
+        ctx = self._ctx(["_myOps", "_pendingOpsFor", "_isHandOp", "_renderSyncStatus"], f"""
+            var bar = {{ hidden: true, innerHTML: 'stale' }};
+            var document = {{ getElementById: id => id === 'sync-status' ? bar : null }};
+            var navigator = {{ onLine: {_json.dumps(online)} }};
+            var currentUser = {{ id: 7 }}, currentGame = {{ id: 1 }}, _adminMode = false;
+            var _flushing = {_json.dumps(flushing)}, _retryTimer = {_json.dumps(retrying or None)};
+            var _outbox = {_json.dumps(ops)};
+        """)
+        ctx.eval("_renderSyncStatus()")
+        return self._q(ctx, "bar")
+
+    _ADD = {"id": "a", "userId": 7, "gameId": 1, "kind": "add"}
+    _REN = {"id": "r", "userId": 7, "gameId": 1, "kind": "player-rename"}
+
+    def test_sync_bar_hidden_and_emptied_when_nothing_is_waiting(self):
+        other = {**self._ADD, "userId": 99}                  # someone else's op on a shared phone
+        self.assertEqual(self._sync_bar([other]), {"hidden": True, "innerHTML": ""})
+
+    def test_sync_bar_messages(self):
+        bar = self._sync_bar([self._ADD, self._REN], online=False)
+        self.assertFalse(bar["hidden"])
+        self.assertIn("Offline — 1 hand and 1 player change saved on this device", bar["innerHTML"])
+        bar = self._sync_bar([self._ADD, {**self._ADD, "id": "b"}], flushing=True)
+        self.assertIn("Syncing 2 hands", bar["innerHTML"])
+        self.assertNotIn("Retry now", bar["innerHTML"])       # no retry button mid-sync
+        bar = self._sync_bar([self._ADD], retrying=True)
+        self.assertIn("weak connection, retrying", bar["innerHTML"])
+        self.assertIn("Retry now", bar["innerHTML"])
+
+    # ── Edit from the saved-hand message ────────────────────────────────────
+    def _edit_by_number(self, hands, n, can_edit=True):
+        import json as _json
+        ctx = self._ctx(["_editHandByNumber"], f"""
+            var edited = null, toasts = [];
+            function editLastHand(id) {{ edited = id; }} function showToast(m) {{ toasts.push(m); }}
+            function _canEditGame() {{ return {_json.dumps(can_edit)}; }}
+            var currentGame = {{ _lastBoard: {{ hands: {_json.dumps(hands)} }} }};
+            _editHandByNumber({n});
+        """)
+        return self._q(ctx, "[edited, toasts]")
+
+    def test_edit_from_saved_message(self):
+        synced  = [{"id": 10, "hand_number": 1}, {"id": 11, "hand_number": 2}]
+        pending = [{"id": 10, "hand_number": 1}, {"id": "opt-x", "hand_number": 2}]
+        self.assertEqual(self._edit_by_number(synced, 2), [11, []])
+        self.assertEqual(self._edit_by_number(pending, 2)[1], ["Still syncing — Edit will work once the hand is saved."])
+        self.assertEqual(self._edit_by_number(synced, 1)[1], ["Only the latest hand can be edited."])
+        self.assertEqual(self._edit_by_number(synced, 2, can_edit=False)[1], ["Only the latest hand can be edited."])
+
+    # ── New game player rows ────────────────────────────────────────────────
+    _ROWS_FAKES = r"""
+        var MIN_PLAYERS = 2, MAX_PLAYERS = 6, SUITS = ['♠','♥','♦','♣','♠','♥'];
+        var selectedPlayerCount = 0, focused = null, _playerSuggestions = ['Ram', 'Sita'];
+        var inputs = [], addBtn = { hidden: false };
+        var unesc = s => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+        var container = {
+          set innerHTML(h) {
+            this._h = h;
+            inputs = [...h.matchAll(/id="(pname-\d+)"[^>]*value="([^"]*)"/g)]
+              .map(m => ({ id: m[1], value: unesc(m[2]), focus() { focused = this.id; } }));
+          },
+          get innerHTML() { return this._h; } };
+        var document = {
+          getElementById: id => id === 'player-inputs' ? container : id === 'add-player-row-btn' ? addBtn
+                              : inputs.find(i => i.id === id) || null,
+          querySelectorAll: sel => sel === '#player-inputs input' ? inputs : [] };
+        function refreshSuggestionPills() {} function _checkCreateGameReady() {}
+        var names = () => inputs.map(i => i.value);
+    """
+
+    def _rows(self):
+        ctx = self._ctx(["esc", "_playerNameValues", "_renderPlayerInputs", "addPlayerRow", "removePlayerRow",
+                         "pickSuggestionPill"], self._ROWS_FAKES)
+        ctx.eval("_renderPlayerInputs(['', ''])")
+        return ctx
+
+    def test_new_game_starts_with_two_rows_that_cannot_be_removed(self):
+        ctx = self._rows()
+        self.assertEqual(self._q(ctx, "names()"), ["", ""])
+        self.assertNotIn("player-row-remove", self._q(ctx, "container.innerHTML"))
+        ctx.eval("removePlayerRow(0)")
+        self.assertEqual(self._q(ctx, "inputs.length"), 2)
+
+    def test_add_player_rows_up_to_six(self):
+        ctx = self._rows()
+        ctx.eval("addPlayerRow()")
+        self.assertEqual(self._q(ctx, "[inputs.length, focused, selectedPlayerCount]"), [3, "pname-2", 3])
+        self.assertIn("player-row-remove", self._q(ctx, "container.innerHTML"))
+        ctx.eval("addPlayerRow(); addPlayerRow(); addPlayerRow(); addPlayerRow()")   # tries a 7th
+        self.assertEqual(self._q(ctx, "[inputs.length, addBtn.hidden]"), [6, True])
+
+    def test_removing_a_row_keeps_the_other_names_in_order(self):
+        ctx = self._rows()
+        ctx.eval("""addPlayerRow(); inputs[0].value = "O'Neil"; inputs[1].value = 'X'; inputs[2].value = 'A "B" <c>';
+                    removePlayerRow(1)""")
+        self.assertEqual(self._q(ctx, "names()"), ["O'Neil", 'A "B" <c>'])   # quotes survive the redraw
+
+    def test_suggestion_fills_next_empty_row_then_adds_one(self):
+        ctx = self._rows()
+        ctx.eval("inputs[0].value = 'Hari'; pickSuggestionPill(0)")
+        self.assertEqual(self._q(ctx, "names()"), ["Hari", "Ram"])
+        ctx.eval("pickSuggestionPill(0)")                     # Ram already listed: ignored
+        self.assertEqual(self._q(ctx, "names()"), ["Hari", "Ram"])
+        ctx.eval("pickSuggestionPill(1)")                     # all full: adds a row
+        self.assertEqual(self._q(ctx, "names()"), ["Hari", "Ram", "Sita"])
+
+    # ── Enter / Go key ──────────────────────────────────────────────────────
+    def test_enter_moves_to_next_empty_box_then_submits(self):
+        ctx = self._ctx(["_onEnter"], r"""
+            var submitted = 0, focused = null;
+            function box(id) { return { id, value: '', handlers: [], focus() { focused = id; },
+                                        addEventListener(t, f) { this.handlers.push(f); } }; }
+            var els = { a: box('a'), b: box('b') };
+            var document = { getElementById: id => els[id] || null };
+            function press(id) { els[id].handlers.forEach(f => f({ key: 'Enter', preventDefault() {} })); }
+            _onEnter(['a', 'b'], () => submitted++);
+        """)
+        ctx.eval("els.a.value = 'Ram'; press('a')")
+        self.assertEqual(self._q(ctx, "[focused, submitted]"), ["b", 0])
+        ctx.eval("els.b.value = '1234'; press('b')")
+        self.assertEqual(self._q(ctx, "submitted"), 1)
+        ctx.eval("press('a')")                                # both filled: Enter anywhere submits
+        self.assertEqual(self._q(ctx, "submitted"), 2)
+
+    # ── Invite links ────────────────────────────────────────────────────────
+    _URL_FAKES = r"""
+        class URLSearchParams {
+          constructor(s) { this.m = new Map(); s.replace(/^\?/, '').split('&').filter(Boolean)
+            .forEach(p => { const [k, v = ''] = p.split('='); this.m.set(decodeURIComponent(k), decodeURIComponent(v)); }); }
+          get(k) { return this.m.has(k) ? this.m.get(k) : null; } has(k) { return this.m.has(k); }
+          delete(k) { this.m.delete(k); } toString() { return [...this.m].map(([k, v]) => k + '=' + v).join('&'); } }
+        var ss = {}, newUrl = null;
+        var sessionStorage = { getItem: k => ss[k] ?? null, setItem: (k, v) => { ss[k] = v; }, removeItem: k => { delete ss[k]; } };
+        var history = { replaceState: (a, b, u) => { newUrl = u; } };
+        var STORAGE_PENDING_JOIN = 'mc-pending-join';
+    """
+
+    def _capture(self, search):
+        import json as _json
+        ctx = self._ctx(["_captureJoinParam"], self._URL_FAKES +
+                        f"var location = {{ search: {_json.dumps(search)}, pathname: '/app', hash: '' }}; _captureJoinParam();")
+        return self._q(ctx, "[ss['mc-pending-join'] ?? null, newUrl]")
+
+    def test_invite_code_is_captured_and_removed_from_the_address(self):
+        self.assertEqual(self._capture("?join=ab12c"), ["AB12C", "/app"])
+        self.assertEqual(self._capture("?join=bad!!&x=1"), [None, "/app?x=1"])   # invalid code ignored, still removed
+        self.assertEqual(self._capture("?x=1"), [None, None])                   # nothing to do
+
+    def _consume(self, response):
+        import json as _json
+        ctx = self._ctx(["_consumePendingJoin"], self._URL_FAKES + f"""
+            ss['mc-pending-join'] = 'AB12C';
+            var opened = null, dialog = false, errs = [], codeBox = {{ value: '' }};
+            function _renderJoinHint() {{}} function openGame(id) {{ opened = id; }}
+            function showJoinDialog() {{ dialog = true; }} function showError(id, m) {{ errs.push(m); }}
+            var document = {{ getElementById: id => id === 'join-code-input' ? codeBox : null }};
+            async function apiFetch() {{ const r = {_json.dumps(response)}; if (r.fail) throw new Error(r.msg); return r.body; }}
+        """)
+        ctx.eval("_consumePendingJoin()").get()
+        return self._q(ctx, "{ opened, dialog, errs, code: codeBox.value, left: ss['mc-pending-join'] ?? null }")
+
+    def test_pending_invite_joins_and_opens_the_game(self):
+        r = self._consume({"body": {"id": 42}})
+        self.assertEqual((r["opened"], r["dialog"], r["left"]), (42, False, None))
+
+    def test_failed_invite_opens_join_dialog_prefilled(self):
+        r = self._consume({"fail": True, "msg": "You own this game."})
+        self.assertEqual((r["opened"], r["dialog"], r["code"], r["errs"], r["left"]),
+                         (None, True, "AB12C", ["You own this game."], None))
+
+    # ── Signing back in on page load ────────────────────────────────────────
+    def _restore(self, response):
+        import json as _json
+        ctx = self._ctx(["_restoreSession"], f"""
+            var store = {{ 'mc-token': 't' }}, STORAGE_TOKEN = 'mc-token';
+            var localStorage = {{ removeItem: k => {{ delete store[k]; }} }};
+            var currentUser = null, screen = null, calls = [], errs = [], listeners = [];
+            function renderUserBadge() {{}} function showScreen(s) {{ screen = s; }}
+            function _consumePendingJoin() {{ calls.push('join'); }} function _flushOutbox() {{ calls.push('flush'); }}
+            function _renderJoinHint() {{ calls.push('hint'); }} function showError(id, m) {{ errs.push(m); }}
+            var window = {{ addEventListener: (t) => listeners.push(t) }};
+            async function apiFetch() {{
+              const r = {_json.dumps(response)};
+              if (r.status !== undefined || r.network) {{ const e = new Error('x'); if (r.status) e.status = r.status; throw e; }}
+              return r.body; }}
+        """)
+        ctx.eval("_restoreSession()").get()
+        return self._q(ctx, "{ token: store['mc-token'] ?? null, user: currentUser, screen, calls, errs, listeners }")
+
+    def test_valid_saved_login_goes_home_and_resumes(self):
+        r = self._restore({"body": {"id": 7, "name": "Ram", "is_admin": False}})
+        self.assertEqual((r["user"]["name"], r["screen"], r["calls"]), ("Ram", "screen-home", ["join", "flush"]))
+
+    def test_expired_login_is_forgotten_and_invite_hint_shown(self):
+        r = self._restore({"status": 401})
+        self.assertEqual((r["token"], r["calls"], r["listeners"]), (None, ["hint"], []))
+
+    def test_no_connection_keeps_login_and_retries_when_online(self):
+        r = self._restore({"network": True})
+        self.assertEqual((r["token"], r["listeners"]), ("t", ["online"]))
+        self.assertIn("Can't reach the server", r["errs"][0])
+
+    # ── Shared result and money formatting ──────────────────────────────────
+    def _result_text(self, totals, stake):
+        import json as _json
+        ctx = self._ctx(["fmtPts", "currencySymbol", "_computeSettlements", "_settlementData", "_settlementText"], f"""
+            var CURRENCY_SYMBOLS = {{ NPR: 'Rs' }};
+            var currentGame = {{ name: 'Dashain', currency: 'NPR', stake_per_point: {stake},
+              players: [{{ id: 1, name: 'Ram' }}, {{ id: 2, name: 'Sita' }}, {{ id: 3, name: 'Hari' }}],
+              _lastBoard: {{ hands: [{{}}, {{}}], totals: {_json.dumps(totals)} }} }};
+        """)
+        return self._q(ctx, "_settlementText()").split("\n")
+
+    def test_shared_result_text_with_stake(self):
+        lines = self._result_text({"1": -30, "2": 50, "3": -20}, 0.5)
+        self.assertEqual(lines[0], "🃏 Dashain — final result (2 hands)")
+        self.assertEqual(lines[1], "🏆 Sita wins with +50 pts")
+        self.assertEqual(lines[4:7], ["1. Sita: +50 (Rs25.00)", "2. Hari: -20 (-Rs10.00)", "3. Ram: -30 (-Rs15.00)"])
+        self.assertIn("Settle up:", lines)
+        self.assertIn("• Ram pays Sita Rs15.00", lines)
+        self.assertIn("• Hari pays Sita Rs10.00", lines)
+
+    def test_shared_result_text_without_stake_has_no_money(self):
+        lines = self._result_text({"1": 5, "2": -5, "3": 0}, 0)
+        self.assertNotIn("Settle up:", lines)
+        self.assertFalse(any("Rs" in l for l in lines))
+
+    def test_total_cells_show_money_with_sign(self):
+        ctx = self._ctx(["fmtPts", "ptsClass", "currencySymbol", "totalCells"], """
+            var CURRENCY_SYMBOLS = { NPR: 'Rs' };
+            var currentGame = { stake_per_point: 0.25, currency: 'NPR' };
+        """)
+        html = self._q(ctx, "totalCells([{ id: 1 }, { id: 2 }], { 1: -10, 2: 10 }, 'td')")
+        self.assertIn("-10", html); self.assertIn("-Rs2.50", html)
+        self.assertIn("+10", html); self.assertIn(">Rs2.50", html)
+
+    # ── Share menu / copy fallback ──────────────────────────────────────────
+    def _share(self, share_mode, clipboard_ok=True):
+        import json as _json
+        ctx = self._ctx(["_shareOrCopy"], f"""
+            var copied = null, prompted = null, shared = 0, label = {{ textContent: 'Share' }};
+            var btn = {{ querySelector: () => label }};
+            var mode = {_json.dumps(share_mode)};
+            var navigator = {{
+              share: mode === 'none' ? undefined : async () => {{
+                shared++;
+                if (mode === 'cancel') {{ const e = new Error('c'); e.name = 'AbortError'; throw e; }}
+                if (mode === 'denied') {{ const e = new Error('d'); e.name = 'NotAllowedError'; throw e; }} }},
+              clipboard: {{ writeText: async t => {{ if (!{_json.dumps(clipboard_ok)}) throw new Error('no'); copied = t; }} }} }};
+            function setTimeout() {{}} function prompt(m, t) {{ prompted = t; }}
+        """)
+        ctx.eval("_shareOrCopy({ text: 'hi' }, btn, 'COPY')").get()
+        return self._q(ctx, "{ shared, copied, prompted, label: label.textContent }")
+
+    def test_share_menu_used_when_available(self):
+        self.assertEqual(self._share("ok"), {"shared": 1, "copied": None, "prompted": None, "label": "Share"})
+
+    def test_closing_the_share_menu_does_not_copy(self):
+        self.assertEqual(self._share("cancel")["copied"], None)
+
+    def test_copy_fallback(self):
+        r = self._share("none")
+        self.assertEqual((r["copied"], r["label"]), ("COPY", "Copied!"))
+        self.assertEqual(self._share("denied")["copied"], "COPY")        # share refused: copy instead
+        self.assertEqual(self._share("none", clipboard_ok=False)["prompted"], "COPY")  # last resort
 
 
 # ════════════════════════════════════════════════════════════════════════════

@@ -501,7 +501,7 @@ The suite uses a fresh temporary SQLite database. Backend coverage is about 91%;
 | `TestGameModel`, `TestModelEdgeCases` | Player limits and names, end/resume, duplicate-save race, permission fallbacks. |
 | `TestRoutes`, `TestRoutesCoverage` | Every endpoint: tampered/expired tokens, strangers and members denied, owner/admin/member rights, players, settings, PIN change, game list/delete/leave/join, input validation, atomic hand edits, retried saves (`client_id`), rate limiting, admin panel, startup checks. |
 | `TestFrontend` | `index.html` structure: JS syntax, required DOM ids, no duplicate ids, inline handlers defined. |
-| `TestFrontendLogic` | The page's own JavaScript run in V8: **phone scoring matches the server** (66 cases incl. randomized), settlement transfers balance, and the offline outbox (retries, rejections, expired login, lost replies, reloads, roster changes). |
+| `TestFrontendLogic` | The page's own JavaScript run in V8 with small fakes for the browser: **phone scoring matches the server** (66 cases incl. randomized) and so does the live points preview; settlement transfers balance; the offline outbox (retries, rejections, expired login, lost replies, reloads, roster changes) and its status bar; hand-entry rules (winner, status, penalty); which controls owners, admins, members and the site admin see; New Game rows, suggestions, missing-field hints and remembered settings; Enter-key handling; invite links; signing back in on load; live refresh; the shared result text and the share/copy fallback. |
 
 Skipped automatically when their dependency is missing: route tests without Flask, `TestFrontendLogic` without `mini-racer`, the JS syntax test without `node` or `mini-racer`.
 
