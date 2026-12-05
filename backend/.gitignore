@@ -1,1 +1,6 @@
 __pycache__/
+
+# Test coverage output (regenerated on every run)
+.coverage
+.coverage.*
+htmlcov/
