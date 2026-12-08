@@ -1686,6 +1686,7 @@ class TestFrontendLogic(unittest.TestCase):
         var document = { getElementById: id => id === 'hand-entries' ? hostEl : { classList: { remove() {} } } };
         function _checkHandReady() {} function _updatePointsPreview() {}
         var currentGame = { penalty_punish: 15, duplee_bonus: 5 };
+        var _showPenalties = true;
         var handEntries = [
           { player_id: 1, name: 'Ram',      status: 'unseen', maal: null, is_winner: false },
           { player_id: 2, name: '<b>Hari</b>', status: 'seen', maal: 4,   is_winner: false },
@@ -1725,6 +1726,22 @@ class TestFrontendLogic(unittest.TestCase):
         self.assertIn("&lt;b&gt;Hari&lt;/b&gt;", cards[1])    # names are escaped
         self.assertNotIn("punish-btn", cards[2])             # winner has no penalty button
         self.assertIn("+5 bonus", cards[2])                  # duplee winner sees the bonus
+
+    def test_penalty_buttons_only_shown_in_penalty_mode(self):
+        ctx = self._ctx(["esc", "renderHandEntries", "togglePunish", "togglePenaltyMode", "_setPenaltyMode"],
+                        self._HAND_FAKES.replace("var _showPenalties = true;", "") + r"""
+            var sw = { on: false, classList: { toggle(c, v) { sw.on = v; } }, setAttribute() {} };
+            var _origGet = document.getElementById;
+            document.getElementById = id => id === 'penalty-mode-switch' ? sw : _origGet(id);
+        """)
+        ctx.eval("_setPenaltyMode(false)")
+        self.assertNotIn("punish-btn", self._q(ctx, "hostEl.innerHTML"))     # off: no flags at all
+        ctx.eval("togglePenaltyMode()")
+        self.assertEqual(self._q(ctx, "[_showPenalties, sw.on]"), [True, True])
+        self.assertEqual(self._q(ctx, "(hostEl.innerHTML.match(/punish-btn/g) || []).length"), 3)
+        ctx.eval("togglePunish(1); togglePenaltyMode()")                     # switching off clears penalties
+        self.assertEqual(self._q(ctx, "[_showPenalties, handEntries[1].is_punished]"), [False, False])
+        self.assertNotIn("punish-btn", self._q(ctx, "hostEl.innerHTML"))
 
     # ── Who sees which game controls ────────────────────────────────────────
     _PERM_IDS = ["add-hand-btn", "end-game-btn", "resume-game-header-btn", "add-player-section",

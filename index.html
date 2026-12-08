@@ -381,12 +381,12 @@ label {
 /* ── Hand entry cards ── */
 .hand-entries {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));   /* never wider than half, whatever the contents */
   gap: 8px;
 }
 .entry-card {
   background: var(--surface2); border: 1px solid var(--border);
-  border-radius: 8px; padding: 9px 10px; transition: border-color .15s;
+  border-radius: 8px; padding: 9px 10px; transition: border-color .15s; min-width: 0;
 }
 .entry-card.winner-card { border-color: var(--gold-dim); background: rgba(201,168,76,.04); }
 [data-theme="light"] .entry-card.winner-card { background: rgba(201,168,76,.07); }
@@ -395,7 +395,7 @@ label {
   margin-bottom: 7px; gap: 6px;
 }
 .entry-player-name {
-  font-family: 'Playfair Display', serif; font-size: 14px; flex: 1;
+  font-family: 'Playfair Display', serif; font-size: 14px; flex: 1; min-width: 0;
   display: flex; align-items: center; gap: 5px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
@@ -414,7 +414,7 @@ label {
 .entry-card-bottom { display: flex; flex-direction: column; gap: 5px; }
 .status-group { display: flex; gap: 3px; }
 .status-btn {
-  flex: 1; padding: 5px 2px; font-family: 'DM Mono', monospace; font-size: 9px;
+  flex: 1; min-width: 0; overflow: hidden; padding: 5px 2px; font-family: 'DM Mono', monospace; font-size: 9px;
   border: 1px solid var(--border); background: var(--surface);
   color: var(--text-dim); border-radius: 4px; transition: all .12s; min-height: 0;
 }
@@ -432,9 +432,17 @@ label {
 .punish-btn:not(.active) { filter: grayscale(1); opacity: .6; }
 .punish-btn:hover { filter: none; opacity: 1; border-color: rgba(192,57,43,.5); }
 .punish-btn.active { border-style: solid; background: rgba(192,57,43,.2); border-color: var(--red); color: var(--red-lt); }
-.maal-group { display: flex; align-items: center; gap: 4px; }
+.maal-group { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; row-gap: 5px; }
+/* Add Hand button row: Finalize, Cancel and the penalty switch always share one line */
+.section-actions.hand-actions { flex-wrap: nowrap; }
+.section-actions.hand-actions > button { min-width: 0; padding-left: 10px; padding-right: 10px; }
+/* Penalty switch in the Add Hand button row: just a flag and the switch */
+.section-actions > .penalty-toggle { flex: 0 0 auto; min-width: 0; margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.penalty-toggle label { margin: 0; font-size: 18px; line-height: 1; cursor: pointer; }
 /* Live points preview on each Add Hand card */
-.pts-preview { font-family: 'Playfair Display', serif; font-size: 15px; font-weight: 700; flex-shrink: 0; min-width: 2.5em; text-align: right; }
+.pts-preview { font-family: 'Playfair Display', serif; font-size: 15px; font-weight: 700; flex-shrink: 0; margin-left: auto; text-align: right; }
+/* Phones: "Finalize Hand" becomes "Finalize" so the button row stays on one line */
+@media (max-width: 600px) { .hide-narrow { display: none; } }
 .hand-preview-hint { font-family: 'DM Mono', monospace; font-size: 11px; color: var(--text-mute); margin: 2px 0 8px; }
 /* Short confirmation after saving, with an optional action */
 .toast {
@@ -1007,9 +1015,15 @@ body {
       <div class="hand-entries" id="hand-entries"></div>
       <div id="add-hand-error" class="error-msg"></div>
       <div id="add-hand-success" class="success-msg"></div>
-      <div class="section-actions">
-        <button class="btn-primary" id="finalize-hand-btn" onclick="finalizeHand()" disabled>Finalize Hand</button>
+      <div class="section-actions hand-actions">
+        <button class="btn-primary" id="finalize-hand-btn" onclick="finalizeHand()" disabled>Finalize<span class="hide-narrow"> Hand</span></button>
         <button class="btn-ghost" onclick="goToCurrentGame()">Cancel</button>
+        <!-- Penalty mode: the 🚩 buttons on the player cards only appear while this is on -->
+        <div class="penalty-toggle">
+          <label for="penalty-mode-switch" aria-hidden="true">🚩</label>
+          <button id="penalty-mode-switch" class="chip-switch" onclick="togglePenaltyMode()"
+            role="switch" aria-checked="false" aria-label="Penalty" title="Penalty: show penalty buttons"></button>
+        </div>
       </div>
     </div>
   </div>
@@ -2192,7 +2206,9 @@ function showAddHand() {
   if (active.length < MIN_PLAYERS) { alert(`At least ${MIN_PLAYERS} players must be active.`); return; }
   _editingHandId = null;
   handEntries = active.map(p => ({ player_id: p.id, name: p.name, status: 'unseen', maal: null, is_winner: false }));
-  isBetterGame = false; renderBetterGameToggle(); renderHandEntries(); _checkHandReady();
+  isBetterGame = false; renderBetterGameToggle();
+  _setPenaltyMode(false);              // also renders the cards
+
   // Show/hide Better Game toggle based on game setting
   document.getElementById('better-game-toggle').style.display =
     currentGame?.allow_better_game ? '' : 'none';
@@ -2212,7 +2228,6 @@ function renderHandEntries() {
       <span class="entry-suit-pip ${SUIT_RED[i%4] ? 'red' : ''}">${SUITS[i%SUITS.length]}</span>
       <div class="entry-card-top">
         <div class="entry-player-name"><span class="entry-player-suit">${SUITS[i%SUITS.length]}</span>${esc(e.name)}</div>
-        <span class="pts-preview" id="pts-prev-${i}"></span>
         <div class="winner-toggle">
           <input type="radio" name="winner" id="win-${i}" ${e.is_winner ? 'checked' : ''} onchange="setWinner(${i})">
           <label class="winner-toggle-label" for="win-${i}">${e.is_winner ? '👑 Winner' : 'Winner?'}</label>
@@ -2234,7 +2249,8 @@ function renderHandEntries() {
           ${e.is_winner && e.status === 'duplee' && (currentGame?.duplee_bonus ?? 0) > 0
             ? `<span style="font-family:'DM Mono',monospace;font-size:11px;color:var(--gold);border:1px solid var(--gold-dim);border-radius:4px;padding:3px 6px;white-space:nowrap">+${currentGame.duplee_bonus} bonus</span>`
             : ''}
-          ${e.is_winner ? '' : `<button class="punish-btn ${e.is_punished ? 'active' : ''}" onclick="togglePunish(${i})"
+          <span class="pts-preview" id="pts-prev-${i}"></span>
+          ${e.is_winner || !_showPenalties ? '' : `<button class="punish-btn ${e.is_punished ? 'active' : ''}" onclick="togglePunish(${i})"
             title="${e.is_punished
               ? `Penalized: treated as unseen and pays ${currentGame?.penalty_punish ?? 15} to the winner. Tap to remove.`
               : 'Penalize this player'}">🚩 ${e.is_punished ? `−${currentGame?.penalty_punish ?? 15}` : 'Penalty'}</button>`}
@@ -2284,6 +2300,21 @@ function setStatus(idx, s) {
   renderHandEntries();
   _checkHandReady();
 }
+// Penalty mode: the 🚩 buttons only show on the player cards while it's on.
+// Switching it off clears any penalties, so nothing hidden still affects the score.
+let _showPenalties = false;
+
+function togglePenaltyMode() { _setPenaltyMode(!_showPenalties); }
+
+function _setPenaltyMode(on) {
+  _showPenalties = on;
+  if (!on) handEntries.forEach(e => { e.is_punished = false; });
+  const sw = document.getElementById('penalty-mode-switch');
+  if (sw) { sw.classList.toggle('on', on); sw.setAttribute('aria-checked', String(on)); }
+  renderHandEntries();
+  _checkHandReady();
+}
+
 // Punished = treated as unseen, and pays the game's punishment points to the winner
 function togglePunish(idx) {
   const e = handEntries[idx];
@@ -2579,8 +2610,7 @@ function editLastHand(handId) {
 
   isBetterGame = hand.better_game;
   renderBetterGameToggle();
-  renderHandEntries();
-  _checkHandReady();
+  _setPenaltyMode(handEntries.some(e => e.is_punished));   // on if this hand had a penalty
 
   // Show/hide Better Game toggle based on game setting
   document.getElementById('better-game-toggle').style.display =
